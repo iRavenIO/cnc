@@ -1,0 +1,223 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// A Location is a directory on this computer (Remote == "") or on a cloud
+// remote configured in rclone ("icloud", later "s3", "gdrive" ...).
+type Location struct {
+	Remote string
+	Path   string // absolute for local, relative to the remote root otherwise
+}
+
+func (l Location) Local() bool { return l.Remote == "" }
+
+func (l Location) String() string {
+	if l.Local() {
+		if home := os.Getenv("HOME"); home != "" && strings.HasPrefix(l.Path, home) {
+			return "~" + strings.TrimPrefix(l.Path, home)
+		}
+		return l.Path
+	}
+	return l.Remote + ":/" + l.Path
+}
+
+// fs and remote are how rclone names a path: the local disk is the "/"
+// filesystem, a cloud is "name:".
+func (l Location) fs() string {
+	if l.Local() {
+		return "/"
+	}
+	return l.Remote + ":"
+}
+
+func (l Location) remote() string { return strings.TrimPrefix(l.Path, "/") }
+
+func (l Location) Join(name string) Location {
+	if l.Local() {
+		return Location{"", filepath.Join(l.Path, name)}
+	}
+	return Location{l.Remote, strings.TrimPrefix(path.Join(l.Path, name), "/")}
+}
+
+func (l Location) Parent() Location {
+	if l.Local() {
+		return Location{"", filepath.Dir(l.Path)}
+	}
+	p := path.Dir(l.Path)
+	if p == "." || p == "/" {
+		p = ""
+	}
+	return Location{l.Remote, p}
+}
+
+func (l Location) Base() string {
+	if l.Local() {
+		return filepath.Base(l.Path)
+	}
+	if l.Path == "" {
+		return l.Remote + ":"
+	}
+	return path.Base(l.Path)
+}
+
+// MountPath is where a cloud location shows up on disk through cnc's
+// mount (~/iCloud for the icloud remote), so programs can open its files;
+// they download the moment they are read.
+func (l Location) MountPath() string {
+	if l.Local() {
+		return l.Path
+	}
+	return filepath.Join(mountDir(l.Remote), filepath.FromSlash(l.Path))
+}
+
+func mountDir(remote string) string {
+	name := remote
+	if remote == "icloud" {
+		name = "iCloud"
+	}
+	return filepath.Join(os.Getenv("HOME"), name)
+}
+
+type Entry struct {
+	Name    string
+	Size    int64
+	Dir     bool
+	ModTime time.Time
+	Cached  bool // cloud file already downloaded to this computer
+}
+
+// List reads a directory, folders first, then by name.
+func List(rc *RC, l Location) ([]Entry, error) {
+	var out []Entry
+	if l.Local() {
+		des, err := os.ReadDir(l.Path)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range des {
+			info, err := d.Info()
+			if err != nil {
+				continue
+			}
+			isDir := d.IsDir()
+			if d.Type()&os.ModeSymlink != 0 {
+				if st, err := os.Stat(filepath.Join(l.Path, d.Name())); err == nil {
+					isDir = st.IsDir()
+				}
+			}
+			out = append(out, Entry{Name: d.Name(), Size: info.Size(), Dir: isDir, ModTime: info.ModTime()})
+		}
+	} else {
+		var res struct {
+			List []struct {
+				Name    string
+				Size    int64
+				IsDir   bool
+				ModTime time.Time
+			} `json:"list"`
+		}
+		if err := rc.Call("operations/list", map[string]any{"fs": l.fs(), "remote": l.remote()}, &res); err != nil {
+			return nil, err
+		}
+		cache := vfsCacheDir(l)
+		for _, e := range res.List {
+			en := Entry{Name: e.Name, Size: e.Size, Dir: e.IsDir, ModTime: e.ModTime}
+			if !e.IsDir {
+				if st, err := os.Stat(filepath.Join(cache, e.Name)); err == nil && st.Size() > 0 {
+					en.Cached = true
+				}
+			}
+			out = append(out, en)
+		}
+	}
+	sortEntries(out)
+	return out, nil
+}
+
+func sortEntries(es []Entry) {
+	sort.SliceStable(es, func(i, j int) bool {
+		if es[i].Dir != es[j].Dir {
+			return es[i].Dir
+		}
+		return strings.ToLower(es[i].Name) < strings.ToLower(es[j].Name)
+	})
+}
+
+// vfsCacheDir is where rclone's mount keeps downloaded copies of a cloud
+// directory's files.
+func vfsCacheDir(l Location) string {
+	base := os.Getenv("XDG_CACHE_HOME")
+	if base == "" {
+		base = filepath.Join(os.Getenv("HOME"), ".cache")
+	}
+	return filepath.Join(base, "rclone", "vfs", l.Remote, filepath.FromSlash(l.Path))
+}
+
+// ---------- operations, all through rclone so local and cloud are alike ----------
+
+// Copy copies a file or a whole folder from src into the directory dst.
+func Copy(rc *RC, src Location, isDir bool, dst Location) (int64, error) {
+	target := dst.Join(src.Base())
+	if isDir {
+		return rc.Async("sync/copy", map[string]any{
+			"srcFs": src.fs() + src.remote(), "dstFs": target.fs() + target.remote(), "createEmptySrcDirs": true,
+		})
+	}
+	return rc.Async("operations/copyfile", map[string]any{
+		"srcFs": src.fs(), "srcRemote": src.remote(), "dstFs": target.fs(), "dstRemote": target.remote(),
+	})
+}
+
+// Move moves a file or folder into the directory dst, or renames it when
+// dst is the full new location (rename == true).
+func Move(rc *RC, src Location, isDir bool, dst Location, rename bool) (int64, error) {
+	target := dst
+	if !rename {
+		target = dst.Join(src.Base())
+	}
+	if isDir {
+		return rc.Async("sync/move", map[string]any{
+			"srcFs": src.fs() + src.remote(), "dstFs": target.fs() + target.remote(),
+			"createEmptySrcDirs": true, "deleteEmptySrcDirs": true,
+		})
+	}
+	return rc.Async("operations/movefile", map[string]any{
+		"srcFs": src.fs(), "srcRemote": src.remote(), "dstFs": target.fs(), "dstRemote": target.remote(),
+	})
+}
+
+func Delete(rc *RC, l Location, isDir bool) (int64, error) {
+	if isDir {
+		return rc.Async("operations/purge", map[string]any{"fs": l.fs(), "remote": l.remote()})
+	}
+	return rc.Async("operations/deletefile", map[string]any{"fs": l.fs(), "remote": l.remote()})
+}
+
+func Mkdir(rc *RC, l Location) error {
+	return rc.Call("operations/mkdir", map[string]any{"fs": l.fs(), "remote": l.remote()}, nil)
+}
+
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %c", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func trimSlashes(s string) string { return strings.Trim(s, "/") }
+
+func cleanPath(s string) string { return filepath.Clean(s) }

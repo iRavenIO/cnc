@@ -1,0 +1,144 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// A fake cloud: an rclone alias remote over a temporary folder, in a
+// throwaway rclone config, so the real one is never touched.
+func fakeCloud(t *testing.T) (*RC, string) {
+	t.Helper()
+	cloud := t.TempDir()
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	os.WriteFile(conf, []byte("[fake]\ntype = alias\nremote = "+cloud+"\n"), 0o600)
+	t.Setenv("RCLONE_CONFIG", conf)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	rc, err := StartRC()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rc.Close)
+	return rc, cloud
+}
+
+func wait(t *testing.T, rc *RC, id int64, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		st, _, err := rc.Job(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Finished {
+			if !st.Success {
+				t.Fatalf("job failed: %s", st.Error)
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("job did not finish")
+}
+
+func TestCloudRoundTrip(t *testing.T) {
+	rc, cloud := fakeCloud(t)
+	if rs := rc.Remotes(); len(rs) != 1 || rs[0] != "fake" {
+		t.Fatalf("remotes: %v", rs)
+	}
+	local := t.TempDir()
+	os.WriteFile(filepath.Join(local, "note.txt"), []byte("hello"), 0o644)
+	os.MkdirAll(filepath.Join(local, "photos", "2026"), 0o755)
+	os.WriteFile(filepath.Join(local, "photos", "2026", "a.jpg"), []byte("jpeg"), 0o644)
+	here, there := Location{"", local}, Location{"fake", ""}
+
+	id, err := Copy(rc, here.Join("note.txt"), false, there)
+	wait(t, rc, id, err)
+	id, err = Copy(rc, here.Join("photos"), true, there)
+	wait(t, rc, id, err)
+	if b, _ := os.ReadFile(filepath.Join(cloud, "photos", "2026", "a.jpg")); string(b) != "jpeg" {
+		t.Fatal("folder copy did not reach the cloud")
+	}
+
+	es, err := List(rc, there)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(es) != 2 || !es[0].Dir || es[0].Name != "photos" || es[1].Name != "note.txt" || es[1].Size != 5 {
+		t.Fatalf("cloud listing (folders first): %+v", es)
+	}
+
+	if err := Mkdir(rc, there.Join("docs")); err != nil {
+		t.Fatal(err)
+	}
+	id, err = Move(rc, there.Join("note.txt"), false, there.Join("docs"), false)
+	wait(t, rc, id, err)
+	id, err = Move(rc, there.Join("docs").Join("note.txt"), false, there.Join("docs").Join("renamed.txt"), true)
+	wait(t, rc, id, err)
+	if _, err := os.Stat(filepath.Join(cloud, "docs", "renamed.txt")); err != nil {
+		t.Fatal("move + rename in the cloud failed")
+	}
+
+	id, err = Copy(rc, there.Join("docs"), true, here)
+	wait(t, rc, id, err)
+	if b, _ := os.ReadFile(filepath.Join(local, "docs", "renamed.txt")); string(b) != "hello" {
+		t.Fatal("download of a folder failed")
+	}
+
+	id, err = Delete(rc, there.Join("photos"), true)
+	wait(t, rc, id, err)
+	if _, err := os.Stat(filepath.Join(cloud, "photos")); !os.IsNotExist(err) {
+		t.Fatal("folder delete in the cloud failed")
+	}
+}
+
+func TestTwoWaySync(t *testing.T) {
+	_, cloud := fakeCloud(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	local := t.TempDir()
+	os.WriteFile(filepath.Join(local, "from-pc.txt"), []byte("pc"), 0o644)
+	os.WriteFile(filepath.Join(cloud, "from-cloud.txt"), []byte("cloud"), 0o644)
+	if on, err := ToggleSync(Location{"", local}, Location{"fake", ""}); !on || err != nil {
+		t.Fatalf("toggle: %v %v", on, err)
+	}
+	if err := RunSync(func(string) {}); err != nil {
+		t.Fatalf("first sync: %v (%s)", err, LoadPairs()[0].LastErr)
+	}
+	if _, err := os.Stat(filepath.Join(cloud, "from-pc.txt")); err != nil {
+		t.Fatal("local file did not reach the cloud")
+	}
+	if _, err := os.Stat(filepath.Join(local, "from-cloud.txt")); err != nil {
+		t.Fatal("cloud file did not reach the computer")
+	}
+	// A later change on the cloud side comes back on the next run.
+	os.WriteFile(filepath.Join(cloud, "later.txt"), []byte("new"), 0o644)
+	if err := RunSync(func(string) {}); err != nil {
+		t.Fatalf("second sync: %v (%s)", err, LoadPairs()[0].LastErr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(local, "later.txt")); string(b) != "new" {
+		t.Fatal("cloud change did not sync back")
+	}
+	if on, _ := ToggleSync(Location{"", local}, Location{"fake", ""}); on || len(LoadPairs()) != 0 {
+		t.Fatal("toggle again should stop syncing")
+	}
+}
+
+func TestLocations(t *testing.T) {
+	l := parseLoc("icloud:Documents/Work/", "/x")
+	if l.Remote != "icloud" || l.Path != "Documents/Work" || l.String() != "icloud:/Documents/Work" {
+		t.Fatalf("parse remote: %+v %s", l, l)
+	}
+	if p := l.Parent(); p.Path != "Documents" || p.Parent().Path != "" || p.Parent().Parent().Path != "" {
+		t.Fatal("parent of cloud paths")
+	}
+	if got := parseLoc("sub/dir", "/home/k").Path; got != "/home/k/sub/dir" {
+		t.Fatalf("relative local: %s", got)
+	}
+	if l.fs() != "icloud:" || (Location{"", "/a/b"}).fs()+(Location{"", "/a/b"}).remote() != "/a/b" {
+		t.Fatal("rclone names")
+	}
+}
