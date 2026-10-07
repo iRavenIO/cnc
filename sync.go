@@ -21,7 +21,7 @@ type SyncPair struct {
 	// iCloud accounts, S3 and Google Drive, ...
 	Path1   string    `json:"path1"`
 	Path2   string    `json:"path2"`
-	Mode    string    `json:"mode,omitempty"` // "" two-way; "link": Path1 moved into Path2 and is a link now
+	Mode    string    `json:"mode,omitempty"` // "" two-way; "link": Path1 moved into Path2 and is a link now; "keeping": that move is under way
 	Ready   bool      `json:"ready"`          // the first full comparison (resync) is done
 	LastRun time.Time `json:"lastRun"`
 	LastErr string    `json:"lastError,omitempty"`
@@ -94,7 +94,7 @@ func (l Location) Spec() string {
 // they are shown as ↗ and found with FindLink.
 func FindPair(ps []SyncPair, a, b Location) int {
 	for i, p := range ps {
-		if p.Mode == "link" {
+		if p.Mode != "" {
 			continue
 		}
 		if b == (Location{}) {
@@ -112,13 +112,33 @@ func FindPair(ps []SyncPair, a, b Location) int {
 
 // FindLink returns the index of the record of a local folder kept in the
 // cloud, or -1.
-func FindLink(ps []SyncPair, local string) int {
+func FindLink(ps []SyncPair, local string) int { return findMode(ps, "link", local) }
+
+// findMode finds the record of a local folder with this mode.
+func findMode(ps []SyncPair, mode, local string) int {
 	for i, p := range ps {
-		if p.Mode == "link" && p.Path1 == local {
+		if p.Mode == mode && p.Path1 == local {
 			return i
 		}
 	}
 	return -1
+}
+
+// TwoWayAround returns a two-way synced local folder that holds l or lies
+// inside it, or "".
+func TwoWayAround(ps []SyncPair, l Location) string {
+	for _, p := range ps {
+		if p.Mode != "" {
+			continue
+		}
+		for _, side := range []string{p.Path1, p.Path2} {
+			s := parseSpec(side)
+			if l.Inside(s) || s.Inside(l) {
+				return s.String()
+			}
+		}
+	}
+	return ""
 }
 
 // ToggleSync starts or stops keeping a and b the same; it reports which,
@@ -140,7 +160,7 @@ func ToggleSync(a, b Location) (on bool, pair SyncPair, err error) {
 func MarkSynced(path1, path2 string, err error) {
 	UpdatePairs(func(ps []SyncPair) []SyncPair {
 		for i := range ps {
-			if ps[i].Mode != "link" && ps[i].Path1 == path1 && ps[i].Path2 == path2 {
+			if ps[i].Mode == "" && ps[i].Path1 == path1 && ps[i].Path2 == path2 {
 				ps[i].LastRun = time.Now()
 				if err != nil {
 					ps[i].LastErr = err.Error()
@@ -174,7 +194,7 @@ func StartSync(rc *RC, p SyncPair) (int64, error) { return rc.Async("sync/bisync
 func RunSync(log func(string)) error {
 	var firstErr error
 	for _, p := range LoadPairs() {
-		if p.Mode == "link" {
+		if p.Mode != "" {
 			continue // nothing to sync: the folder is the cloud folder
 		}
 		if i := FindPair(LoadPairs(), parseSpec(p.Path1), parseSpec(p.Path2)); i < 0 {

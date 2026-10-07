@@ -7,7 +7,10 @@ rclone's backends work the same way once linked.
 
 - Copy, move, rename, delete and make folders between this computer and a
   cloud, or between two clouds, with progress. A file or folder that is
-  already there is only replaced after you say so.
+  already there is only replaced after you say so. When both panes show
+  the same files by different ways (a link, `~/iCloud/X` and `icloud:X`),
+  copy, move and sync are refused. A folder that holds a mounted disk or
+  cloud (such as `~/iCloud` itself) is never deleted or moved as a whole.
 - The cloud as a drive: `cnc setup` mounts iCloud at `~/iCloud`; files are
   listed at once and downloaded the moment something opens them.
 - Sync any two places (this computer, iCloud, a second iCloud, S3, Google
@@ -20,14 +23,17 @@ rclone's backends work the same way once linked.
     `p` downloads files to keep them here, `u` frees the space again.
     An empty cloud folder takes the files itself; otherwise they go into a
     new folder of the same name inside it. A folder holding links or
-    another disk is refused, since those cannot be uploaded.
+    another disk is refused, since those cannot be uploaded, and so is a
+    folder inside (or around) a two-way synced one. If it stops half way,
+    F9 2 on the same folder goes on into the same cloud folder.
   - F9 on two panes that are already synced offers to stop it.
   - Deleting the link (F8) removes only the link: the folder stays in the
     cloud. Deleting files inside it deletes them in the cloud, and cnc says
     so.
 - Copies, moves, deletes and syncs show a progress window: Esc cancels,
   `b` or `F11` sends it to the background, `F11` or `w` brings it back.
-  Quitting while something runs asks first.
+  Quitting (`F12`, `q`, `:q`, `Ctrl+C`) while something runs asks first;
+  `:q!` or a second `Ctrl+C` quits anyway.
 - Cloud files are downloaded to `~/.cache/cnc/open` to be opened (copies
   unused for a day are removed). `F4` on a cloud file saves back to the
   cloud: through the mount when there is one, otherwise the changed copy

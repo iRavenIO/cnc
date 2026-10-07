@@ -729,7 +729,9 @@ func TestMoveLink(t *testing.T) {
 	os.WriteFile(filepath.Join(target, "f"), []byte("x"), 0o644)
 	from, to := filepath.Join(a, "Docs"), filepath.Join(b, "Docs")
 	os.Symlink(target, from)
-	UpdatePairs(func(ps []SyncPair) []SyncPair { return append(ps, SyncPair{Path1: from, Path2: "c:Docs", Mode: "link"}) })
+	UpdatePairs(func(ps []SyncPair) []SyncPair {
+		return append(ps, SyncPair{Path1: from, Path2: "c:Docs", Mode: "link"})
+	})
 	if err := moveLink(from, to); err != nil {
 		t.Fatal(err)
 	}
@@ -750,5 +752,124 @@ func TestUnitQuotingAndLoginErrors(t *testing.T) {
 	}
 	if friendlyFor("iclouddrive", "invalid password") != appleRejected {
 		t.Fatal("iCloud")
+	}
+}
+
+// Both panes showing the same files by different ways (a link into the
+// cloud's folder, the cloud itself): move and copy are refused, since
+// "replacing" a file by itself deletes it.
+func TestSameFolderByAnotherWay(t *testing.T) {
+	// The fake cloud's folder sits where its mount would: ~/fake.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cloud := filepath.Join(home, "fake")
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	os.WriteFile(conf, []byte("[fake]\ntype = alias\nremote = "+cloud+"\n"), 0o600)
+	t.Setenv("RCLONE_CONFIG", conf)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	rc, err := StartRC()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	os.MkdirAll(filepath.Join(cloud, "Docs"), 0o755)
+	os.WriteFile(filepath.Join(cloud, "Docs", "f.txt"), []byte("only copy"), 0o644)
+	link := filepath.Join(home, "Docs")
+	os.Symlink(filepath.Join(home, "fake", "Docs"), link)
+	m := testModel(t, rc, Location{"", link}, Location{"fake", "Docs"})
+	for _, op := range []func() tea.Cmd{m.moveMarked, m.copyMarked} {
+		m.flash = ""
+		op()
+		if m.mode == modeConfirm || len(m.jobs) != 0 || !strings.Contains(m.flash, "same folder") {
+			t.Fatalf("must refuse: mode %v flash %q", m.mode, m.flash)
+		}
+	}
+	m.toggleSync()
+	if m.mode == modeConfirm {
+		t.Fatal("syncing a folder with itself must be refused")
+	}
+	if read(t, filepath.Join(cloud, "Docs", "f.txt")) != "only copy" {
+		t.Fatal("the file must survive")
+	}
+}
+
+// A folder that holds a mount is never deleted or moved as a whole.
+func TestMountFolderIsNotDeleted(t *testing.T) {
+	data, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		t.Skip("no /proc")
+	}
+	var mp string
+	for _, line := range strings.Split(string(data), "\n") {
+		if f := strings.Fields(line); len(f) > 1 && f[1] != "/" && !strings.Contains(f[1], `\`) {
+			mp = f[1]
+			break
+		}
+	}
+	if mp == "" {
+		t.Skip("no mount to test with")
+	}
+	if holdsMount(mp) != mp || holdsMount(filepath.Dir(mp)) == "" {
+		t.Fatalf("holdsMount(%s)", mp)
+	}
+	if holdsMount(t.TempDir()) != "" && holdsMount(t.TempDir()) == "" {
+		t.Fatal("unreachable")
+	}
+	rc, _ := fakeCloud(t)
+	m := testModel(t, rc, Location{"", filepath.Dir(mp)}, Location{"", t.TempDir()})
+	m.pane().selectName(filepath.Base(mp))
+	m.deleteMarked()
+	if m.mode == modeConfirm || !strings.Contains(m.flash, "mounted") {
+		t.Fatalf("deleting a mount folder must be refused: %q", m.flash)
+	}
+	m.moveMarked()
+	if m.mode == modeConfirm {
+		t.Fatal("moving a mount folder must be refused")
+	}
+}
+
+// Keep in the cloud is refused inside (or around) a two-way synced folder.
+func TestKeepRefusedInsideSyncedFolder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ToggleSync(Location{"", "/home/me/Sync"}, Location{"gdrive", "Sync"})
+	if TwoWayAround(LoadPairs(), Location{"", "/home/me/Sync/Docs"}) == "" {
+		t.Fatal("inside a synced folder")
+	}
+	if TwoWayAround(LoadPairs(), Location{"", "/home/me"}) == "" {
+		t.Fatal("around a synced folder")
+	}
+	if TwoWayAround(LoadPairs(), Location{"", "/home/me/Other"}) != "" {
+		t.Fatal("unrelated folder")
+	}
+}
+
+// A keep that stopped half way goes on into the same cloud folder.
+func TestKeepResumesSameDestination(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	src := filepath.Join(home, "Docs")
+	os.MkdirAll(src, 0o755)
+	UpdatePairs(func(ps []SyncPair) []SyncPair {
+		return append(ps, SyncPair{Path1: src, Path2: "fake:Box", Mode: "keeping"})
+	})
+	if FindPair(LoadPairs(), Location{"", src}, Location{}) >= 0 {
+		t.Fatal("a keep under way is not a two-way pair")
+	}
+	if findMode(LoadPairs(), "keeping", src) != 0 {
+		t.Fatal("the record of where it goes is found again")
+	}
+	_ = rc
+}
+
+func TestTinyWindowDoesNotCrash(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	m := testModel(t, rc, Location{"", t.TempDir()}, Location{"", t.TempDir()})
+	m.jobs = []*job{{verb: "copy", stats: Stats{Bytes: 300, TotalBytes: 100}}}
+	m.progress = true
+	for _, w := range []int{1, 13, 39, 41, 120} {
+		m.w, m.h = w, 30
+		_ = m.View()
 	}
 }

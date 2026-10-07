@@ -346,7 +346,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := k.String()
 	if key == "ctrl+c" {
-		return m, tea.Quit
+		// Asks while jobs run, like q; a second Ctrl+C quits anyway.
+		if m.running() == 0 || m.mode == modeConfirm {
+			return m, tea.Quit
+		}
+		m.help = false
+		return m, m.quit()
 	}
 	if m.help {
 		m.help = false
@@ -723,10 +728,56 @@ func describeTaken(es []Entry) string {
 }
 
 // intoItself says why a folder cannot go into the other pane's folder.
-func intoItself(p *panel, ts []Entry, dst Location) string {
+// Both panes may show the same files by different ways (a link, the mount
+// folder, the cloud itself), so this compares where they really are.
+func (m *model) intoItself(p *panel, ts []Entry, dst Location) string {
+	if m.canon(p.loc) == m.canon(dst) {
+		return "both panes show the same folder"
+	}
+	real := m.canon(dst)
 	for _, e := range ts {
-		if e.Dir && dst.Inside(p.loc.Join(e.Name)) {
+		if e.Dir && real.Inside(m.canon(p.loc.Join(e.Name))) {
 			return "cannot put “" + e.Name + "” inside itself"
+		}
+	}
+	return ""
+}
+
+// canon is where a location really is: links followed, and a path in a
+// cloud's mount named as that cloud.
+func (m *model) canon(l Location) Location {
+	if !l.Local() {
+		return Location{l.Remote, trimSlashes(l.Path)}
+	}
+	if c, ok := cloudOf(l.Path, m.remotes); ok {
+		return Location{c.Remote, trimSlashes(c.Path)}
+	}
+	if real, err := filepath.EvalSymlinks(l.Path); err == nil {
+		return Location{"", real}
+	}
+	return l
+}
+
+// holdsMount names a disk or cloud mounted at a local path or inside it:
+// deleting or moving that folder would go into the mount and empty it.
+func holdsMount(path string) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		real = path
+	}
+	data, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		return ""
+	}
+	unesc := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		mp := unesc.Replace(f[1])
+		if mp == real || strings.HasPrefix(mp, strings.TrimSuffix(real, "/")+"/") {
+			return mp
 		}
 	}
 	return ""
@@ -759,7 +810,7 @@ func (m *model) copyMarked() tea.Cmd {
 		m.say("both panes show the same folder")
 		return nil
 	}
-	if why := intoItself(p, ts, o.loc); why != "" {
+	if why := m.intoItself(p, ts, o.loc); why != "" {
 		m.say(why)
 		return nil
 	}
@@ -835,7 +886,11 @@ func (m *model) moveMarked() tea.Cmd {
 	if len(ts) == 0 || p.loc == o.loc {
 		return nil
 	}
-	if why := intoItself(p, ts, o.loc); why != "" {
+	if why := m.intoItself(p, ts, o.loc); why != "" {
+		m.say(why)
+		return nil
+	}
+	if why := m.mountInside(p, ts); why != "" {
 		m.say(why)
 		return nil
 	}
@@ -873,6 +928,22 @@ func (m *model) moveMarked() tea.Cmd {
 	return nil
 }
 
+// mountInside says why local folders cannot be deleted or moved as a
+// whole: a disk or cloud is mounted there, and its files would go too.
+func (m *model) mountInside(p *panel, ts []Entry) string {
+	if !p.loc.Local() {
+		return ""
+	}
+	for _, e := range ts {
+		if e.Dir && !e.Link {
+			if mp := holdsMount(p.loc.Join(e.Name).Path); mp != "" {
+				return "“" + e.Name + "” holds " + mp + ", a mounted disk or cloud: its files would go too. Work inside it instead"
+			}
+		}
+	}
+	return ""
+}
+
 func (m *model) deleteMarked() tea.Cmd {
 	p := m.pane()
 	ts := p.targets()
@@ -886,6 +957,10 @@ func (m *model) deleteMarked() tea.Cmd {
 		// A folder kept in the cloud, or the mount itself: deleting here
 		// deletes in the cloud.
 		where = "from " + c.Remote + " (this folder is in the cloud)"
+	}
+	if why := m.mountInside(p, ts); why != "" {
+		m.say(why)
+		return nil
 	}
 	var links, rest []Entry
 	for _, e := range ts {
@@ -989,8 +1064,8 @@ func (m *model) mkdir(name string) tea.Cmd {
 // any two places (this computer, iCloud, another iCloud, S3, Google ...).
 func (m *model) toggleSync() tea.Cmd {
 	a, b := m.panes[0].loc, m.panes[1].loc
-	if a == b {
-		m.say("both panes show the same folder")
+	if a == b || m.canon(a) == m.canon(b) || m.canon(a).Inside(m.canon(b)) || m.canon(b).Inside(m.canon(a)) {
+		m.say("the two panes show the same files: nothing to sync")
 		return nil
 	}
 	if FindPair(LoadPairs(), a, b) < 0 {
@@ -1115,8 +1190,9 @@ func (m *model) openWith(prog string) tea.Cmd {
 	}
 	if st, err := os.Stat(dst); err == nil && st.Mode().Perm()&0o200 != 0 && st.ModTime().After(e.ModTime.Add(2*time.Second)) {
 		// An edit whose upload failed: keep it aside, never overwrite it.
-		os.Rename(dst, dst+".unsent-edit")
-		m.say("an earlier edit that did not reach the cloud is kept as " + dst + ".unsent-edit")
+		kept := fmt.Sprintf("%s.unsent-edit-%d", dst, time.Now().Unix())
+		os.Rename(dst, kept)
+		m.say("an earlier edit that did not reach the cloud is kept as " + kept)
 	}
 	os.Remove(dst) // an older read-only copy would block the download
 	id, err := m.rc.Async("operations/copyfile", map[string]any{
@@ -1223,7 +1299,7 @@ func (m *model) command(line string) tea.Cmd {
 	case "sync":
 		n := 0
 		for _, p := range LoadPairs() {
-			if p.Mode == "link" {
+			if p.Mode != "" {
 				continue // a folder kept in the cloud is the cloud folder
 			}
 			m.syncNow(p)
@@ -1251,6 +1327,9 @@ func (m *model) command(line string) tea.Cmd {
 func (m model) View() string {
 	if m.w == 0 {
 		return ""
+	}
+	if m.w < 40 || m.h < 12 {
+		return "cnc needs a window of at least 40×12"
 	}
 	if m.help {
 		return m.helpView()
@@ -1284,7 +1363,7 @@ func (m model) infoLine() string {
 				pct = float64(j.stats.Bytes) / float64(j.stats.TotalBytes)
 			}
 			barW := 20
-			n := int(pct * float64(barW))
+			n := max(0, min(barW, int(pct*float64(barW)))) // rclone's totals can lag behind
 			bar := s.accent.Render(strings.Repeat("━", n)) + s.muted.Render(strings.Repeat("─", barW-n))
 			more := ""
 			if k := m.running() - 1; k > 0 {
@@ -1492,6 +1571,7 @@ func (m model) bar(frac float64, w int) string {
 	if frac > 1 {
 		frac = 1
 	}
+	w = max(0, w)
 	n := int(frac * float64(w))
 	return m.s.accent.Render(strings.Repeat("█", n)) + m.s.muted.Render(strings.Repeat("░", w-n))
 }
@@ -1639,8 +1719,19 @@ func (m *model) keepInCloud() tea.Cmd {
 			return nil
 		}
 	}
-	if FindPair(LoadPairs(), src, Location{}) >= 0 {
-		m.say(src.String() + " is synced two-way: stop that first (F9)")
+	// A synced folder around it would lose these files on its other side:
+	// sync does not follow the link that takes their place.
+	if around := TwoWayAround(LoadPairs(), src); around != "" {
+		m.say(around + " is synced two-way, and holds or is inside " + src.String() + ": stop that sync first (F9)")
+		return nil
+	}
+	// An earlier try that stopped half way goes on into the same folder,
+	// never into a new one inside it.
+	if i := findMode(LoadPairs(), "keeping", src.Path); i >= 0 {
+		dst = parseSpec(LoadPairs()[i].Path2)
+		m.question = fmt.Sprintf("Go on keeping %s in %s (started earlier)? Copy what is missing, check, then delete it here and leave a link?", src, dst)
+		m.mode = modeConfirm
+		m.onConfirm = m.confirmKeep(src, dst)
 		return nil
 	}
 	right := m.panes[1]
@@ -1659,7 +1750,12 @@ func (m *model) keepInCloud() tea.Cmd {
 	}
 	m.question = fmt.Sprintf("Copy everything in %s to %s, check it, then delete it here and leave a link?", src, dst)
 	m.mode = modeConfirm
-	m.onConfirm = func(m *model) tea.Cmd {
+	m.onConfirm = m.confirmKeep(src, dst)
+	return nil
+}
+
+func (m *model) confirmKeep(src, dst Location) func(*model) tea.Cmd {
+	return func(m *model) tea.Cmd {
 		m.say("looking through " + src.String() + "…")
 		return func() tea.Msg {
 			if bad := keepProblems(src.Path); len(bad) > 0 {
@@ -1668,11 +1764,18 @@ func (m *model) keepInCloud() tea.Cmd {
 			return keepMsg{src, dst}
 		}
 	}
-	return nil
 }
 
-// startKeep uploads, checks, and swaps the folder for a link.
+// startKeep uploads, checks, and swaps the folder for a link. A record of
+// where it goes is kept until the link is in place, so a try that stops
+// half way can go on later into the same folder.
 func (m *model) startKeep(src, dst Location) tea.Cmd {
+	UpdatePairs(func(ps []SyncPair) []SyncPair {
+		if findMode(ps, "keeping", src.Path) < 0 {
+			ps = append(ps, SyncPair{Path1: src.Path, Path2: dst.Spec(), Mode: "keeping"})
+		}
+		return ps
+	})
 	id, err := m.rc.Async("sync/copy", map[string]any{"srcFs": src.Path, "dstFs": dst.fs() + dst.remote(), "createEmptySrcDirs": true})
 	m.startJob("upload "+src.String()+" → "+dst.String(), id, err)
 	if err != nil {
@@ -1698,6 +1801,9 @@ func (m *model) startKeep(src, dst Location) tea.Cmd {
 					return errMsg{err}
 				}
 				UpdatePairs(func(ps []SyncPair) []SyncPair {
+					if i := findMode(ps, "keeping", src.Path); i >= 0 {
+						ps = append(ps[:i], ps[i+1:]...)
+					}
 					return append(ps, SyncPair{Path1: src.Path, Path2: dst.Spec(), Mode: "link", Ready: true, LastRun: time.Now()})
 				})
 				return doneMsg{text: src.String() + " now lives in " + dst.String() + " · p downloads here, u frees space"}
