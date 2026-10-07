@@ -148,7 +148,7 @@ func Login(arg string) error {
 	saveLoginTime(name)
 	fmt.Printf("\nLinked %s as %q.\n", prov.label, name)
 	fmt.Printf("  %-22s mounts it at %s (files download when opened)\n", "cnc setup "+name, mountDir(name))
-	fmt.Printf("  %-22s then press F11 to open it in a pane\n", "cnc")
+	fmt.Printf("  %-22s then press F10 to open it in a pane\n", "cnc")
 	return nil
 }
 
@@ -284,7 +284,7 @@ func friendly(msg string) string {
 	return msg
 }
 
-// loginCommand runs `cnc login` from inside the commander (F11, then "link a cloud").
+// loginCommand runs `cnc login` from inside the commander (F10, then "link a cloud").
 func loginCommand() *exec.Cmd {
 	self, err := os.Executable()
 	if err != nil {

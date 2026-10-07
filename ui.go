@@ -270,7 +270,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.progress && m.mode == modeNormal {
 		switch key {
-		case "esc", "c", "f10":
+		case "esc", "c":
 			m.question = "Cancel " + m.progressTitle() + "? Files already done stay done."
 			m.mode = modeConfirm
 			m.onConfirm = func(m *model) tea.Cmd {
@@ -288,9 +288,9 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.say("cancelled")
 				return nil
 			}
-		case "b", "enter", " ":
+		case "b", "enter", " ", "f11", "w":
 			m.progress = false
-			m.say("still working in the background · w shows the progress again")
+			m.say("still working in the background · F11 shows the progress again")
 		}
 		return m, nil
 	}
@@ -326,11 +326,11 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "enter", "l":
 			m.mode = modeNormal
 			if m.drives[m.driveSel] == "+" {
-				return m, tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press F11 to open the new cloud") })
+				return m, tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press F10 to open the new cloud") })
 			}
 			cmd := m.openDrive(m.drives[m.driveSel])
 			return m, cmd
-		case "esc", "q", "h":
+		case "esc", "q", "h", "f10":
 			m.mode = modeNormal
 		}
 		return m, nil
@@ -430,9 +430,11 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return flashMsg("terminal opened in " + loc.String())
 		}
-	case "w":
+	case "f11", "w":
 		if m.running() > 0 {
 			m.progress = true
+		} else {
+			m.say("no background jobs")
 		}
 	case "p":
 		cmd := m.pin()
@@ -440,7 +442,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "u":
 		cmd := m.unpin()
 		return m, cmd
-	case "f11", "D", "alt+1", "alt+2":
+	case "f10", "D", "alt+1", "alt+2":
 		if key == "alt+1" {
 			m.active = 0
 		} else if key == "alt+2" {
@@ -480,7 +482,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		m.mode = modeChoice
-	case "f10", "q":
+	case "f12", "q":
 		return m, tea.Quit
 	}
 	return m, nil
@@ -888,7 +890,7 @@ func (m *model) command(line string) tea.Cmd {
 	case "h", "help":
 		m.help = true
 	case "login":
-		return tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press F11 to open the new cloud") })
+		return tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press F10 to open the new cloud") })
 	default:
 		m.say("unknown command: " + f[0] + "  (? for help)")
 	}
@@ -1010,7 +1012,7 @@ func (m model) statusLine() string {
 func (m model) keyBar() string {
 	s := m.s
 	keys := [][2]string{{"1", "Help"}, {"2", "Rename"}, {"3", "View"}, {"4", "Edit"}, {"5", "Copy"},
-		{"6", "Move"}, {"7", "Mkdir"}, {"8", "Delete"}, {"9", "Sync"}, {"10", "Quit"}, {"11", "Drives"}}
+		{"6", "Move"}, {"7", "Mkdir"}, {"8", "Delete"}, {"9", "Sync"}, {"10", "Drives"}, {"11", "Jobs"}, {"12", "Quit"}}
 	var b strings.Builder
 	for _, k := range keys {
 		b.WriteString(s.accent.Bold(true).Render(k[0]) + s.dim.Render(k[1]) + "  ")
@@ -1050,12 +1052,12 @@ func (m model) helpView() string {
 		title("Moving"),
 		h("j k  ↓ ↑", "down / up"), h("h ← Backspace", "parent folder"), h("l → Enter", "open folder or file"),
 		h("gg G", "first / last"), h("Ctrl+d / u", "half a page"), h("Tab", "other pane"),
-		h("/", "filter as you type"), h("F11 Alt+1/2", "disk or cloud, link one"), h("=", "same folder both sides"), h("T", "terminal here (ssh on SFTP)"),
-		h("Ctrl+r", "refresh"), h("w", "progress window"),
+		h("/", "filter as you type"), h("F10 Alt+1/2", "disk or cloud, link one"), h("=", "same folder both sides"), h("T", "terminal here (ssh on SFTP)"),
+		h("Ctrl+r", "refresh"), h("F11 w", "background jobs"),
 		"",
 		title("Commands"),
 		h(":cd path", "~/…, /…, icloud:Docs"), h(":mkdir name", "new folder"), h(":sync", "sync now"),
-		h(":drive icloud", "pane to a cloud"), h(":q F10 q", "quit"),
+		h(":drive icloud", "pane to a cloud"), h(":q F12 q", "quit"),
 	}
 	right := []string{
 		title("Files") + s.dim.Render("  marked, else the cursor"),

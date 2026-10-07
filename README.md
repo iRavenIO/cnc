@@ -18,7 +18,7 @@ rclone's backends work the same way once linked.
     lists everything and opens like before; files download when opened.
     `p` downloads files to keep them here, `u` frees the space again.
 - Copies, moves, deletes and syncs show a progress window: Esc cancels,
-  `b` sends it to the background, `w` brings it back.
+  `b` or `F11` sends it to the background, `F11` or `w` brings it back.
 - Colours follow the current Omarchy theme.
 
 ## Requirements
@@ -41,7 +41,7 @@ cnc status         # linked clouds and synced folders
 ```
 
 Passwords and keys go straight to rclone over a private socket; cnc keeps
-no copy of them. In the commander, `F11` then "link a cloud" does the same.
+no copy of them. In the commander, `F10` then "link a cloud" does the same.
 
 ## Keys
 
@@ -60,11 +60,12 @@ no copy of them. In the commander, `F11` then "link a cloud" does the same.
 | `F3` `v` / `F4` `e` | view / edit text |
 | `F9` `s` | sync the two panes: 1 two-way, 2 keep it in the right pane |
 | `p` / `u` | download here / free the space (cloud files) |
-| `w` | progress window |
+| `F11` `w` | background jobs: progress window, press again to hide |
 | `/` | filter the folder as you type |
 | `T` | terminal in this folder (SSH session on an SFTP server) |
-| `F11`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane, or link a new one |
+| `F10`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane, or link a new one |
 | `:cd`, `:mkdir`, `:sync`, `:drive`, `:q` | commands |
+| `F12` `q` | quit |
 | `?` / `F1` | help |
 
 In a cloud pane, ☁ means the file is only in the cloud and ✓ that it is

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // A fake cloud: an rclone alias remote over a temporary folder, in a
@@ -309,5 +311,50 @@ func TestLaunchIsSilentAndDetached(t *testing.T) {
 	}
 	if f, ok := cmd.Stdout.(*os.File); !ok || f.Name() != os.DevNull {
 		t.Fatal("the app's output must not reach cnc's screen")
+	}
+}
+
+// F10 picks a disk or cloud, F11 shows and hides the background jobs,
+// F12 quits.
+func TestFunctionKeys(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	m := newModel(rc, Location{Path: t.TempDir()}, Location{Path: t.TempDir()})
+	press := func(m model, key tea.KeyType) (model, tea.Cmd) {
+		next, cmd := m.Update(tea.KeyMsg{Type: key})
+		return next.(model), cmd
+	}
+
+	m, _ = press(m, tea.KeyF10)
+	if m.mode != modeDrives {
+		t.Fatal("F10 should open the drive picker")
+	}
+	m, _ = press(m, tea.KeyF10)
+	if m.mode != modeNormal {
+		t.Fatal("F10 again should close it")
+	}
+
+	m, _ = press(m, tea.KeyF11)
+	if m.progress || m.flash != "no background jobs" {
+		t.Fatalf("F11 with nothing running: progress=%v flash=%q", m.progress, m.flash)
+	}
+	m.jobs = []*job{{verb: "copy"}}
+	m, _ = press(m, tea.KeyF11)
+	if !m.progress {
+		t.Fatal("F11 should show the running job")
+	}
+	m, _ = press(m, tea.KeyF11)
+	if m.progress || m.running() != 1 {
+		t.Fatal("F11 again should hide it and leave the job running")
+	}
+
+	if _, cmd := press(m, tea.KeyF12); cmd == nil {
+		t.Fatal("F12 should quit")
+	} else if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("F12 should quit")
+	}
+	if _, cmd := press(m, tea.KeyF10); cmd != nil {
+		if _, ok := cmd().(tea.QuitMsg); ok {
+			t.Fatal("F10 must not quit any more")
+		}
 	}
 }
