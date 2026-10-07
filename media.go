@@ -1,12 +1,15 @@
 package main
 
 import (
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Opening files: each kind in a fitting app, in its own window, detached
@@ -98,13 +101,59 @@ func launch(argv []string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-// tempCopyPath is where a cloud file is downloaded to be opened.
-func tempCopyPath(l Location) string {
-	return filepath.Join(os.TempDir(), "cnc", l.Remote, filepath.FromSlash(l.Path))
+// openCacheDir holds cloud files downloaded to be opened. It is on disk,
+// not in /tmp (RAM on most Linux systems, where a big video does not fit),
+// and only this user can read it.
+func openCacheDir() string {
+	base := os.Getenv("XDG_CACHE_HOME")
+	if base == "" {
+		base = filepath.Join(os.Getenv("HOME"), ".cache")
+	}
+	return filepath.Join(base, "cnc", "open")
 }
 
-// haveTempCopy reports whether a complete download is already there.
-func haveTempCopy(l Location, size int64) bool {
+// tempCopyPath is where a cloud file is downloaded to be opened.
+func tempCopyPath(l Location) string {
+	return filepath.Join(openCacheDir(), l.Remote, filepath.FromSlash(l.Path))
+}
+
+// haveTempCopy reports whether a complete, current download is already
+// there: same size and same time as the file in the cloud.
+func haveTempCopy(l Location, size int64, mod time.Time) bool {
 	st, err := os.Stat(tempCopyPath(l))
-	return err == nil && st.Size() == size
+	if err != nil || st.Size() != size {
+		return false
+	}
+	d := st.ModTime().Sub(mod)
+	return d < 2*time.Second && d > -2*time.Second
+}
+
+// roomFor says why a download of size bytes into dir would not fit.
+func roomFor(dir string, size int64) error {
+	var fsSt syscall.Statfs_t
+	if err := syscall.Statfs(dir, &fsSt); err != nil {
+		return nil // cannot tell: let the download try
+	}
+	free := int64(fsSt.Bavail) * int64(fsSt.Bsize)
+	if free < size+256<<20 {
+		return fmt.Errorf("not enough space to download it: %s free, %s needed", humanSize(free), humanSize(size))
+	}
+	return nil
+}
+
+// cleanOpenCache removes downloads not used for a day.
+func cleanOpenCache() {
+	dir := openCacheDir()
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && time.Since(info.ModTime()) > 24*time.Hour {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && time.Since(time.Unix(st.Atim.Unix())) < 24*time.Hour {
+				return nil // opened recently
+			}
+			os.Remove(p)
+		}
+		return nil
+	})
 }

@@ -17,41 +17,71 @@ import (
 
 // cnc drives rclone through its remote-control daemon. One daemon serves
 // the whole session, so cloud logins and directory caches are reused, and
-// it listens on a socket in the private runtime directory: nothing else on
-// the machine can talk to it, and no password ever shows up in a process
-// list.
+// it listens on a socket in a directory only this user can enter (the
+// runtime directory, or a fresh private one): nothing else on the machine
+// can talk to it, and no password ever shows up in a process list.
 
 type RC struct {
-	sock string
-	cmd  *exec.Cmd
-	http *http.Client
+	sock   string
+	tmpDir string // made for the socket when there is no runtime directory
+	cmd    *exec.Cmd
+	exited chan struct{}
+	http   *http.Client
 }
 
-func runtimeDir() string {
+// sockDir is a directory only this user can enter.
+func sockDir() (dir string, made bool, err error) {
 	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
-		return d
+		if st, err := os.Stat(d); err == nil && st.IsDir() && st.Mode().Perm()&0o077 == 0 && ownedByMe(st) {
+			return d, false, nil
+		}
 	}
-	return os.TempDir()
+	d, err := os.MkdirTemp("", "cnc-") // 0700
+	return d, err == nil, err
+}
+
+func ownedByMe(st os.FileInfo) bool {
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	return ok && int(sys.Uid) == os.Getuid()
 }
 
 func StartRC() (*RC, error) {
 	if _, err := exec.LookPath("rclone"); err != nil {
 		return nil, errors.New("rclone is not installed (pacman -S rclone)")
 	}
-	sock := filepath.Join(runtimeDir(), fmt.Sprintf("cnc-%d.sock", os.Getpid()))
+	dir, made, err := sockDir()
+	if err != nil {
+		return nil, err
+	}
+	sock := filepath.Join(dir, fmt.Sprintf("cnc-%d.sock", os.Getpid()))
 	os.Remove(sock)
 	cmd := exec.Command("rclone", "rcd", "--rc-addr", "unix://"+sock, "--rc-no-auth")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	if err := cmd.Start(); err != nil {
+		if made {
+			os.RemoveAll(dir)
+		}
 		return nil, err
 	}
-	r := &RC{sock: sock, cmd: cmd, http: &http.Client{
+	r := &RC{sock: sock, cmd: cmd, exited: make(chan struct{}), http: &http.Client{
+		Timeout: 5 * time.Minute, // a hung daemon must not hang cnc for ever
 		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 		}},
 	}}
+	if made {
+		r.tmpDir = dir
+	}
+	go func() { cmd.Wait(); close(r.exited) }()
 	for i := 0; i < 100; i++ {
-		if r.Call("rc/noop", nil, nil) == nil {
+		select {
+		case <-r.exited:
+			r.Close()
+			return nil, errors.New("rclone stopped right after starting")
+		default:
+		}
+		if st, err := os.Lstat(sock); err == nil && st.Mode()&os.ModeSocket != 0 && ownedByMe(st) &&
+			r.Call("rc/noop", nil, nil) == nil {
 			return r, nil
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -62,10 +92,17 @@ func StartRC() (*RC, error) {
 
 func (r *RC) Close() {
 	if r.cmd != nil && r.cmd.Process != nil {
-		r.cmd.Process.Signal(syscall.SIGTERM)
-		r.cmd.Wait()
+		select {
+		case <-r.exited:
+		default:
+			r.cmd.Process.Signal(syscall.SIGTERM)
+			<-r.exited
+		}
 	}
 	os.Remove(r.sock)
+	if r.tmpDir != "" {
+		os.RemoveAll(r.tmpDir)
+	}
 }
 
 // Call runs one rc method with in as JSON and decodes the answer into out.

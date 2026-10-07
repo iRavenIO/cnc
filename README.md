@@ -6,7 +6,8 @@ works today and S3, Google Drive, Dropbox, OneDrive and the rest of
 rclone's backends work the same way once linked.
 
 - Copy, move, rename, delete and make folders between this computer and a
-  cloud, or between two clouds, with progress.
+  cloud, or between two clouds, with progress. A file or folder that is
+  already there is only replaced after you say so.
 - The cloud as a drive: `cnc setup` mounts iCloud at `~/iCloud`; files are
   listed at once and downloaded the moment something opens them.
 - Sync any two places (this computer, iCloud, a second iCloud, S3, Google
@@ -17,8 +18,24 @@ rclone's backends work the same way once linked.
     (cloud) folder, checked, deleted here, and replaced by a link. It still
     lists everything and opens like before; files download when opened.
     `p` downloads files to keep them here, `u` frees the space again.
+    An empty cloud folder takes the files itself; otherwise they go into a
+    new folder of the same name inside it. A folder holding links or
+    another disk is refused, since those cannot be uploaded.
+  - F9 on two panes that are already synced offers to stop it.
+  - Deleting the link (F8) removes only the link: the folder stays in the
+    cloud. Deleting files inside it deletes them in the cloud, and cnc says
+    so.
 - Copies, moves, deletes and syncs show a progress window: Esc cancels,
   `b` or `F11` sends it to the background, `F11` or `w` brings it back.
+  Quitting while something runs asks first.
+- Cloud files are downloaded to `~/.cache/cnc/open` to be opened (copies
+  unused for a day are removed). `F4` on a cloud file saves back to the
+  cloud: through the mount when there is one, otherwise the changed copy
+  is uploaded when the editor closes. Copies opened in other apps are
+  read-only, so an app cannot quietly save into the copy.
+- `p` keeps files in the mount's cache, which holds up to 20 GB for up to
+  30 days; rclone may drop older ones after that (they download again when
+  opened). `u` refuses files whose changes are not uploaded yet.
 - Colours follow the current Omarchy theme.
 
 ## Requirements
@@ -47,14 +64,16 @@ no copy of them. In the commander, `F10` then "link a cloud" does the same.
 
 | Keys | |
 |---|---|
-| `j` `k` `h` `l`, arrows, `gg` `G`, `Ctrl+d/u` | move, open, go up |
+| `j` `k` `h` `l`, arrows, `gg` `G`, `Home` `End`, `Ctrl+d/u` | move, open, go up |
 | `Tab` | other pane |
+| `=` | the same folder in the other pane |
+| `Ctrl+r` | refresh |
 | `Space` / `Insert`, `*`, `Esc` | mark, invert, unmark |
 | `F5` `c` `yy` | copy to the other pane |
 | `F6` `m` | move to the other pane |
-| `F2` `r` | rename |
+| `F2` `r` `Shift+F6` | rename |
 | `F7` `n` | new folder |
-| `F8` `dd` `Del` | delete (asks first) |
+| `F8` `dd` `Del` | delete (asks first; `y` or `Enter` confirms, `n` or `Esc` does not) |
 | `Enter` / `o` | open: videos and music in mpv, photos in imv (←/→ for the rest of the folder), other files in their app; cloud files are downloaded first |
 | `X` | close the app opened from cnc |
 | `F3` `v` / `F4` `e` | view / edit text |
@@ -63,9 +82,9 @@ no copy of them. In the commander, `F10` then "link a cloud" does the same.
 | `F11` `w` | background jobs: progress window, press again to hide |
 | `/` | filter the folder as you type |
 | `T` | terminal in this folder (SSH session on an SFTP server) |
-| `F10`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane, or link a new one |
-| `:cd`, `:mkdir`, `:sync`, `:drive`, `:q` | commands |
-| `F12` `q` | quit |
+| `F10` `D`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane, or link a new one |
+| `:cd`, `:mkdir`, `:sync`, `:drive` (`:d`), `:login`, `:q` (`:q!` without asking) | commands |
+| `F12` `q` | quit (asks while jobs run) |
 | `?` / `F1` | help |
 
 In a cloud pane, ☁ means the file is only in the cloud and ✓ that it is

@@ -93,6 +93,7 @@ type Entry struct {
 	ModTime time.Time
 	Cached  bool // cloud file already downloaded to this computer
 	InCloud bool // local entry that lives in a cloud (inside a mount)
+	Link    bool // local symlink (a folder kept in the cloud is one)
 }
 
 // List reads a directory, folders first, then by name.
@@ -108,13 +109,13 @@ func List(rc *RC, l Location) ([]Entry, error) {
 			if err != nil {
 				continue
 			}
-			isDir := d.IsDir()
-			if d.Type()&os.ModeSymlink != 0 {
+			isDir, link := d.IsDir(), d.Type()&os.ModeSymlink != 0
+			if link {
 				if st, err := os.Stat(filepath.Join(l.Path, d.Name())); err == nil {
 					isDir = st.IsDir()
 				}
 			}
-			out = append(out, Entry{Name: d.Name(), Size: info.Size(), Dir: isDir, ModTime: info.ModTime()})
+			out = append(out, Entry{Name: d.Name(), Size: info.Size(), Dir: isDir, ModTime: info.ModTime(), Link: link})
 		}
 	} else {
 		var res struct {
@@ -192,8 +193,10 @@ func Copy(rc *RC, src Location, isDir bool, dst Location) (int64, error) {
 }
 
 // Move moves a file or folder into the directory dst, or renames it when
-// dst is the full new location (rename == true).
-func Move(rc *RC, src Location, isDir bool, dst Location, rename bool) (int64, error) {
+// dst is the full new location (rename == true). replace: a file already
+// there was confirmed to be replaced; it is replaced even when rclone would
+// call the two the same (same size and time) and only delete the source.
+func Move(rc *RC, src Location, isDir bool, dst Location, rename bool, replace ...bool) (int64, error) {
 	target := dst
 	if !rename {
 		target = dst.Join(src.Base())
@@ -204,9 +207,13 @@ func Move(rc *RC, src Location, isDir bool, dst Location, rename bool) (int64, e
 			"createEmptySrcDirs": true, "deleteEmptySrcDirs": true,
 		})
 	}
-	return rc.Async("operations/movefile", map[string]any{
+	in := map[string]any{
 		"srcFs": src.fs(), "srcRemote": src.remote(), "dstFs": target.fs(), "dstRemote": target.remote(),
-	})
+	}
+	if len(replace) > 0 && replace[0] {
+		in["_config"] = map[string]any{"IgnoreTimes": true}
+	}
+	return rc.Async("operations/movefile", in)
 }
 
 func Delete(rc *RC, l Location, isDir bool) (int64, error) {
@@ -218,6 +225,25 @@ func Delete(rc *RC, l Location, isDir bool) (int64, error) {
 
 func Mkdir(rc *RC, l Location) error {
 	return rc.Call("operations/mkdir", map[string]any{"fs": l.fs(), "remote": l.remote()}, nil)
+}
+
+// Inside reports whether l is a or lies below it, on the same disk or
+// cloud (copying a folder into itself would never end).
+func (l Location) Inside(a Location) bool {
+	if l.Remote != a.Remote {
+		return false
+	}
+	if l.Local() {
+		return l.Path == a.Path || strings.HasPrefix(l.Path, strings.TrimSuffix(a.Path, "/")+"/")
+	}
+	return a.Path == "" || l.Path == a.Path || strings.HasPrefix(l.Path, a.Path+"/")
+}
+
+// isLink tells whether a local path is a symlink itself (not what it
+// points to).
+func isLink(path string) bool {
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode()&os.ModeSymlink != 0
 }
 
 func humanSize(n int64) string {

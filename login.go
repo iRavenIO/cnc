@@ -103,6 +103,10 @@ func Login(arg string) error {
 		params["apple_id"] = p.line("Apple ID (email): ")
 		params["password"] = p.secret("Apple ID password: ")
 	}
+	existed := false
+	for _, r := range rc.Remotes() {
+		existed = existed || r == name
+	}
 	var ans cfgAnswer
 	err = rc.Call("config/create", map[string]any{
 		"name": name, "type": prov.typ, "parameters": params,
@@ -112,7 +116,7 @@ func Login(arg string) error {
 	retries := 0
 	for err == nil && ans.State != "" && ans.Option != nil {
 		if ans.Error != "" {
-			fmt.Println("  " + friendly(ans.Error))
+			fmt.Println("  " + friendlyFor(prov.typ, ans.Error))
 		}
 		reply := ask(p, ans.Option)
 		if ans.Option.IsPassword && reply != "" {
@@ -132,18 +136,22 @@ func Login(arg string) error {
 		}, &next)
 		// A wrong or expired code: say so plainly and ask again.
 		if err != nil && is2FA(ans.Option) && retries < 3 {
-			fmt.Println("  " + friendly(err.Error()))
+			fmt.Println("  " + friendlyFor(prov.typ, err.Error()))
 			retries++
 			err = nil
 			continue
 		}
 		ans = next
 	}
-	if err != nil {
-		return fmt.Errorf("%s", friendly(err.Error()))
+	if err == nil && ans.Error != "" {
+		err = fmt.Errorf("%s", ans.Error)
 	}
-	if ans.Error != "" {
-		return fmt.Errorf("%s", friendly(ans.Error))
+	if err != nil {
+		if !existed {
+			// Do not leave a half-made remote (with the password) behind.
+			rc.Call("config/delete", map[string]any{"name": name}, nil)
+		}
+		return fmt.Errorf("%s", friendlyFor(prov.typ, err.Error()))
 	}
 	saveLoginTime(name)
 	fmt.Printf("\nLinked %s as %q.\n", prov.label, name)
@@ -257,6 +265,17 @@ func is2FA(o *cfgOption) bool {
 	return o != nil && (strings.Contains(strings.ToLower(o.Help), "2fa") || strings.Contains(strings.ToLower(o.Name), "2fa"))
 }
 
+// friendlyFor is friendly, but only blames Apple when it is iCloud.
+func friendlyFor(typ, msg string) string {
+	f := friendly(msg)
+	if typ != "iclouddrive" && f == appleRejected {
+		return msg
+	}
+	return f
+}
+
+const appleRejected = "Apple did not accept the Apple ID or password."
+
 // friendly turns Apple's and rclone's raw errors into one readable line.
 func friendly(msg string) string {
 	if i := strings.Index(msg, "{"); i >= 0 {
@@ -279,7 +298,7 @@ func friendly(msg string) string {
 		return "That code was wrong or has expired. Use the newest code from your phone."
 	case strings.Contains(low, "invalid") && strings.Contains(low, "password"),
 		strings.Contains(low, "401") && strings.Contains(low, "auth"):
-		return "Apple did not accept the Apple ID or password."
+		return appleRejected
 	}
 	return msg
 }

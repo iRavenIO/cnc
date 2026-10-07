@@ -101,12 +101,14 @@ func (p *panel) view(m *model, w, h int, active bool) string {
 	if nameW < 8 {
 		nameW = 8
 	}
+	p.cursor = max(0, min(p.cursor, len(p.shown)-1))
 	if p.cursor < p.top {
 		p.top = p.cursor
 	}
 	if p.cursor >= p.top+rows {
 		p.top = p.cursor - rows + 1
 	}
+	p.top = max(0, p.top)
 	var lines []string
 	switch {
 	case p.loading:

@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -52,6 +54,22 @@ func LoadPairs() []SyncPair {
 	return ps
 }
 
+// UpdatePairs changes sync.json under a lock, so cnc's window and the
+// five-minute timer never overwrite each other's changes.
+func UpdatePairs(change func([]SyncPair) []SyncPair) error {
+	os.MkdirAll(configDir(), 0o700)
+	lock, err := os.OpenFile(filepath.Join(configDir(), "sync.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	return SavePairs(change(LoadPairs()))
+}
+
 func SavePairs(ps []SyncPair) error {
 	os.MkdirAll(configDir(), 0o700)
 	data, _ := json.MarshalIndent(ps, "", "  ")
@@ -70,13 +88,18 @@ func (l Location) Spec() string {
 	return l.Remote + ":" + l.remote()
 }
 
-// FindPair returns the index of the pair joining a and b (in either
-// order), or -1. With b empty it finds any pair that a is part of.
+// FindPair returns the index of the two-way pair joining a and b (in
+// either order), or -1. With b empty it finds any two-way pair that a is
+// part of. Folders kept in the cloud (Mode "link") are not two-way pairs:
+// they are shown as ↗ and found with FindLink.
 func FindPair(ps []SyncPair, a, b Location) int {
 	for i, p := range ps {
+		if p.Mode == "link" {
+			continue
+		}
 		if b == (Location{}) {
-			if p.Mode != "link" && (p.Path1 == a.Spec() || p.Path2 == a.Spec()) {
-				return i // two-way pairs only: a link is shown as ↗ instead
+			if p.Path1 == a.Spec() || p.Path2 == a.Spec() {
+				return i
 			}
 			continue
 		}
@@ -87,32 +110,47 @@ func FindPair(ps []SyncPair, a, b Location) int {
 	return -1
 }
 
-// ToggleSync starts or stops keeping a and b the same; it reports which.
-func ToggleSync(a, b Location) (bool, error) {
-	ps := LoadPairs()
-	if i := FindPair(ps, a, b); i >= 0 {
-		ps = append(ps[:i], ps[i+1:]...)
-		return false, SavePairs(ps)
+// FindLink returns the index of the record of a local folder kept in the
+// cloud, or -1.
+func FindLink(ps []SyncPair, local string) int {
+	for i, p := range ps {
+		if p.Mode == "link" && p.Path1 == local {
+			return i
+		}
 	}
-	ps = append(ps, SyncPair{Path1: a.Spec(), Path2: b.Spec()})
-	return true, SavePairs(ps)
+	return -1
+}
+
+// ToggleSync starts or stops keeping a and b the same; it reports which,
+// and the pair when it was started.
+func ToggleSync(a, b Location) (on bool, pair SyncPair, err error) {
+	err = UpdatePairs(func(ps []SyncPair) []SyncPair {
+		if i := FindPair(ps, a, b); i >= 0 {
+			on = false
+			return append(ps[:i], ps[i+1:]...)
+		}
+		on, pair = true, SyncPair{Path1: a.Spec(), Path2: b.Spec()}
+		return append(ps, pair)
+	})
+	return on, pair, err
 }
 
 // MarkSynced records the result of a sync run done elsewhere (in cnc's
-// window, through rclone's daemon).
+// window, through rclone's daemon). A pair stopped meanwhile stays stopped.
 func MarkSynced(path1, path2 string, err error) {
-	ps := LoadPairs()
-	for i := range ps {
-		if ps[i].Path1 == path1 && ps[i].Path2 == path2 {
-			ps[i].LastRun = time.Now()
-			if err != nil {
-				ps[i].LastErr = err.Error()
-			} else {
-				ps[i].Ready, ps[i].LastErr = true, ""
+	UpdatePairs(func(ps []SyncPair) []SyncPair {
+		for i := range ps {
+			if ps[i].Mode != "link" && ps[i].Path1 == path1 && ps[i].Path2 == path2 {
+				ps[i].LastRun = time.Now()
+				if err != nil {
+					ps[i].LastErr = err.Error()
+				} else {
+					ps[i].Ready, ps[i].LastErr = true, ""
+				}
 			}
 		}
-	}
-	SavePairs(ps)
+		return ps
+	})
 }
 
 // bisyncParams are the settings every sync run uses.
@@ -130,13 +168,17 @@ func StartSync(rc *RC, p SyncPair) (int64, error) { return rc.Async("sync/bisync
 
 // RunSync syncs every pair once. The first run of a pair does a full
 // comparison (--resync) that copies everything missing to both sides.
+// Each result is written as soon as that pair is done, and only into a
+// pair that still exists, so pairs started or stopped in cnc meanwhile
+// stay as they were set.
 func RunSync(log func(string)) error {
-	ps := LoadPairs()
 	var firstErr error
-	for i := range ps {
-		p := &ps[i]
+	for _, p := range LoadPairs() {
 		if p.Mode == "link" {
 			continue // nothing to sync: the folder is the cloud folder
+		}
+		if i := FindPair(LoadPairs(), parseSpec(p.Path1), parseSpec(p.Path2)); i < 0 {
+			continue // stopped while an earlier pair was syncing
 		}
 		args := []string{"bisync", p.Path1, p.Path2, "--create-empty-src-dirs", "--resilient", "--recover",
 			"--max-lock", "2m", "--conflict-resolve", "newer", "--conflict-loser", "num"}
@@ -145,22 +187,30 @@ func RunSync(log func(string)) error {
 		}
 		log(fmt.Sprintf("syncing %s ⇄ %s", p.Path1, p.Path2))
 		out, err := exec.Command("rclone", args...).CombinedOutput()
-		p.LastRun = time.Now()
+		var runErr error
 		if err != nil {
-			p.LastErr = lastLine(string(out))
-			log("  error: " + p.LastErr)
+			runErr = fmt.Errorf("%s", lastLine(string(out)))
+			log("  error: " + runErr.Error())
 			if firstErr == nil {
 				firstErr = err
 			}
-			continue
+		} else {
+			log("  done")
 		}
-		p.Ready, p.LastErr = true, ""
-		log("  done")
-	}
-	if err := SavePairs(ps); err != nil {
-		return err
+		MarkSynced(p.Path1, p.Path2, runErr)
 	}
 	return firstErr
+}
+
+// parseSpec reads what Spec wrote: a local path or "remote:path".
+func parseSpec(s string) Location {
+	if filepath.IsAbs(s) {
+		return Location{"", s}
+	}
+	if r, p, ok := strings.Cut(s, ":"); ok {
+		return Location{r, p}
+	}
+	return Location{"", s}
 }
 
 func lastLine(s string) string {

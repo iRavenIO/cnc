@@ -37,7 +37,8 @@ func terminalCommand(rc *RC, l Location) ([]string, error) {
 		if dir == "" {
 			dir = "."
 		}
-		return append(args, host, "cd "+shellQuote(dir)+" 2>/dev/null; exec \"$SHELL\" -l"), nil
+		// "--" so a host that starts with "-" is never read as an option.
+		return append(args, "--", host, "cd "+shellQuote(dir)+" 2>/dev/null; exec \"${SHELL:-sh}\" -l"), nil
 	}
 	if mounted(l.Remote) {
 		return terminalCommand(rc, Location{"", l.MountPath()})

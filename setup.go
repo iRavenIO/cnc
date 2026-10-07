@@ -37,9 +37,9 @@ After=network-online.target
 
 [Service]
 Type=notify
-ExecStartPre=/usr/bin/mkdir -p %[2]s
-ExecStart=/usr/bin/rclone mount %[1]s: %[2]s --vfs-cache-mode full --vfs-cache-max-age 720h --vfs-cache-max-size 20G --dir-cache-time 5m --poll-interval 1m
-ExecStop=/usr/bin/fusermount3 -u %[2]s
+ExecStartPre=%[5]s -p %[4]s
+ExecStart=%[6]s mount %[3]s %[4]s --vfs-cache-mode full --vfs-cache-max-age 720h --vfs-cache-max-size 20G --dir-cache-time 5m --poll-interval 1m
+ExecStop=%[7]s -u %[4]s
 Restart=on-failure
 RestartSec=30
 
@@ -54,6 +54,28 @@ Description=cnc: two-way sync of the folders marked in cnc
 Type=oneshot
 ExecStart=%[1]s sync
 `
+
+// unitArg quotes one argument for a systemd unit line: spaces, quotes,
+// backslashes and % (systemd's specifier sign) stay literal.
+func unitArg(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "%", "%%")
+	return `"` + s + `"`
+}
+
+// unitText is free text in a unit (Description): only % needs care.
+func unitText(s string) string { return strings.ReplaceAll(s, "%", "%%") }
+
+// binPath finds a program for a unit file, which needs a full path.
+func binPath(name, fallback string) string {
+	if p, err := exec.LookPath(name); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+	}
+	return fallback
+}
 
 const syncTimer = `[Unit]
 Description=cnc: sync every five minutes
@@ -74,9 +96,11 @@ func Setup(remote string) error {
 	dir := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
 	os.MkdirAll(dir, 0o755)
 	files := map[string]string{
-		"cnc-mount-" + remote + ".service": fmt.Sprintf(mountUnit, remote, mountDir(remote)),
-		"cnc-sync.service":                 fmt.Sprintf(syncService, self),
-		"cnc-sync.timer":                   syncTimer,
+		"cnc-mount-" + remote + ".service": fmt.Sprintf(mountUnit, unitText(remote), unitText(mountDir(remote)),
+			unitArg(remote+":"), unitArg(mountDir(remote)), unitArg(binPath("mkdir", "/usr/bin/mkdir")),
+			unitArg(binPath("rclone", "/usr/bin/rclone")), unitArg(binPath("fusermount3", "/usr/bin/fusermount3"))),
+		"cnc-sync.service": fmt.Sprintf(syncService, unitArg(self)),
+		"cnc-sync.timer":   syncTimer,
 	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {

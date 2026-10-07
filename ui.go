@@ -66,8 +66,10 @@ type model struct {
 	help      bool
 	player    *exec.Cmd // the app opened last for a file (X closes it)
 	playing   string
-	progress  bool // the progress window is open (Esc/c cancels, b hides it)
+	progress  bool // the progress window is open (Esc cancels, b or F11 hides it)
 	types     map[string]string
+	remotes   []string // linked clouds, refreshed with every listing
+	polling   bool     // a job status poll is under way
 }
 
 type (
@@ -76,9 +78,13 @@ type (
 		loc     Location
 		entries []Entry
 		err     error
+		synced  bool
+		linkTo  string
+		remotes []string
 	}
-	tickMsg time.Time
-	doneMsg struct {
+	polledMsg []polled
+	tickMsg   time.Time
+	doneMsg   struct {
 		err  error
 		text string // said when it worked
 	}
@@ -86,19 +92,27 @@ type (
 	flashMsg string
 )
 
+// polled is one job's state, fetched off the UI thread.
+type polled struct {
+	id    int64
+	st    JobStatus
+	stats Stats
+	err   error
+}
+
 func newModel(rc *RC, left, right Location) model {
 	th := loadTheme()
 	in := textinput.New()
 	in.Prompt = ""
 	in.CharLimit = 4096
-	m := model{rc: rc, th: th, s: newStyles(th), input: in}
+	m := model{rc: rc, th: th, s: newStyles(th), input: in, remotes: rc.Remotes()}
 	m.panes[0], m.panes[1] = newPanel(left), newPanel(right)
 	return m
 }
 
 func (m model) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.load(0), m.load(1), tick()}
-	for _, r := range m.rc.Remotes() {
+	cmds := []tea.Cmd{m.load(0), m.load(1), tick(), func() tea.Msg { cleanOpenCache(); return nil }}
+	for _, r := range m.remotes {
 		if r == "icloud" {
 			if age, ok := LoginAge(r); ok && age > 25*24*time.Hour {
 				cmds = append(cmds, func() tea.Msg {
@@ -114,22 +128,22 @@ func tick() tea.Cmd {
 	return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
-// load lists a pane's directory in the background.
+// load lists a pane's directory in the background, with what the title
+// shows (synced, kept in the cloud).
 func (m *model) load(i int) tea.Cmd {
 	p := m.panes[i]
 	p.loading, p.err = true, ""
 	loc, rc := p.loc, m.rc
-	pairs := LoadPairs()
-	p.synced = FindPair(pairs, loc, Location{}) >= 0
-	p.linkTo = ""
-	if loc.Local() {
-		if c, ok := cloudOf(loc.Path, m.rc.Remotes()); ok {
-			p.linkTo = c.String()
-		}
-	}
 	return func() tea.Msg {
-		es, err := List(rc, loc)
-		return listedMsg{i, loc, es, err}
+		msg := listedMsg{pane: i, loc: loc, remotes: rc.Remotes()}
+		msg.synced = FindPair(LoadPairs(), loc, Location{}) >= 0
+		if loc.Local() {
+			if c, ok := cloudOf(loc.Path, msg.remotes); ok {
+				msg.linkTo = c.String()
+			}
+		}
+		msg.entries, msg.err = List(rc, loc)
+		return msg
 	}
 }
 
@@ -151,6 +165,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // the pane moved on meanwhile
 		}
 		p.loading = false
+		p.synced, p.linkTo = msg.synced, msg.linkTo
+		if msg.remotes != nil {
+			m.remotes = msg.remotes
+		}
 		if msg.err != nil {
 			p.err = msg.err.Error()
 			p.setEntries(nil)
@@ -161,27 +179,73 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		changed := false
 		var next []tea.Cmd
+		var ids []int64
 		for _, j := range m.jobs {
 			if j.done {
 				continue
 			}
-			if j.lj != nil {
-				stats, done, err := j.lj.snapshot()
-				j.stats = stats
-				if done {
-					j.done, j.at, changed = true, time.Now(), true
-					if err != nil && !j.cancelled {
-						j.err = err.Error()
-					}
-					if j.then != nil && !j.cancelled {
-						next = append(next, j.then(&m, err == nil, JobStatus{}))
-					}
-				}
+			if j.lj == nil {
+				ids = append(ids, j.id)
 				continue
 			}
-			st, stats, err := m.rc.Job(j.id)
+			stats, done, err := j.lj.snapshot()
 			j.stats = stats
-			if err != nil || st.Finished {
+			if done {
+				j.done, j.at, changed = true, time.Now(), true
+				if err != nil && !j.cancelled {
+					j.err = err.Error()
+				}
+				if j.then != nil && !j.cancelled {
+					next = append(next, j.then(&m, err == nil, JobStatus{}))
+				}
+			}
+		}
+		if len(ids) > 0 && !m.polling {
+			// rclone is asked off the UI thread, so a busy daemon never
+			// freezes the screen.
+			m.polling = true
+			rc := m.rc
+			next = append(next, func() tea.Msg {
+				out := make(polledMsg, 0, len(ids))
+				for _, id := range ids {
+					st, stats, err := rc.Job(id)
+					out = append(out, polled{id, st, stats, err})
+				}
+				return out
+			})
+		}
+		// Forget finished jobs after a few seconds.
+		keep := m.jobs[:0]
+		for _, j := range m.jobs {
+			if !j.done || time.Since(j.at) < 4*time.Second || j.err != "" && time.Since(j.at) < 15*time.Second {
+				keep = append(keep, j)
+			}
+		}
+		m.jobs = keep
+		if m.running() == 0 {
+			m.progress = false
+		}
+		if m.flash != "" && time.Since(m.flashAt) > 6*time.Second {
+			m.flash = ""
+		}
+		next = append(next, tick())
+		if changed {
+			next = append(next, m.reloadAll())
+		}
+		return m, tea.Batch(next...)
+	case polledMsg:
+		m.polling = false
+		var next []tea.Cmd
+		for _, r := range msg {
+			for _, j := range m.jobs {
+				if j.lj != nil || j.id != r.id || j.done {
+					continue
+				}
+				j.stats = r.stats
+				st, err := r.st, r.err
+				if err == nil && !st.Finished {
+					continue
+				}
 				j.done, j.at = true, time.Now()
 				if j.pair != nil && !j.cancelled {
 					var e error
@@ -202,27 +266,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if j.then != nil && !j.cancelled {
 					next = append(next, j.then(&m, err == nil && st.Success, st))
 				}
-				changed = true
+				next = append(next, m.reloadAll())
 			}
 		}
-		// Forget finished jobs after a few seconds.
-		keep := m.jobs[:0]
-		for _, j := range m.jobs {
-			if !j.done || time.Since(j.at) < 4*time.Second || j.err != "" && time.Since(j.at) < 15*time.Second {
-				keep = append(keep, j)
-			}
-		}
-		m.jobs = keep
 		if m.running() == 0 {
 			m.progress = false
 		}
-		if m.flash != "" && time.Since(m.flashAt) > 6*time.Second {
-			m.flash = ""
-		}
-		if changed {
-			return m, tea.Batch(append(next, tick(), m.reloadAll())...)
-		}
-		return m, tick()
+		return m, tea.Batch(next...)
 	case doneMsg:
 		if msg.err != nil {
 			m.say("error: " + msg.err.Error())
@@ -244,13 +294,47 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.player, m.playing = msg.cmd, msg.name
 		m.say("opened " + msg.name + " in its own window · X closes it")
 		return m, nil
+	case keepMsg:
+		cmd := m.startKeep(msg.src, msg.dst)
+		return m, cmd
 	case selectMsg:
 		m.panes[msg.pane].selectName(msg.name)
 		return m, nil
 	case execMsg:
 		parts := strings.Fields(msg.prog)
 		cmd := exec.Command(parts[0], append(parts[1:], msg.path)...)
-		return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return doneMsg{err: err} })
+		if msg.upload == nil {
+			return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return doneMsg{err: err} })
+		}
+		// Editing a downloaded copy of a cloud file: send it back if it
+		// changed, or the edit would be lost.
+		before, _ := os.Stat(msg.path)
+		path, dst := msg.path, *msg.upload
+		return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+			after, serr := os.Stat(path)
+			if err != nil || serr != nil || before == nil ||
+				(after.ModTime().Equal(before.ModTime()) && after.Size() == before.Size()) {
+				return doneMsg{err: err}
+			}
+			return editedMsg{path, dst}
+		})
+	case editedMsg:
+		id, err := m.rc.Async("operations/copyfile", map[string]any{
+			"srcFs": "/", "srcRemote": strings.TrimPrefix(msg.path, "/"), "dstFs": msg.dst.fs(), "dstRemote": msg.dst.remote(),
+		})
+		m.startJob("upload "+msg.dst.Base()+" (your edit) → "+msg.dst.Parent().String(), id, err)
+		kept := "your edit is kept in " + msg.path + " for a day: copy it to the cloud with F5"
+		if err != nil {
+			m.say("error: upload failed, " + kept)
+			return m, nil
+		}
+		m.jobs[len(m.jobs)-1].then = func(m *model, ok bool, _ JobStatus) tea.Cmd {
+			if !ok {
+				return func() tea.Msg { return flashMsg("upload failed, " + kept) }
+			}
+			return nil
+		}
+		return m, nil
 	case tea.KeyMsg:
 		return m.key(msg)
 	}
@@ -270,7 +354,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.progress && m.mode == modeNormal {
 		switch key {
-		case "esc", "c":
+		case "esc":
 			m.question = "Cancel " + m.progressTitle() + "? Files already done stay done."
 			m.mode = modeConfirm
 			m.onConfirm = func(m *model) tea.Cmd {
@@ -359,7 +443,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "k", "up":
 		p.move(-1)
 	case "G", "end":
-		p.cursor = len(p.shown) - 1
+		p.cursor = max(0, len(p.shown)-1)
 	case "home":
 		p.cursor = 0
 	case "ctrl+d", "pgdown":
@@ -406,7 +490,8 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?", "f1":
 		m.help = true
 	case "=":
-		m.other().loc = p.loc
+		o := m.other()
+		o.loc, o.filter, o.marked, o.cursor, o.top = p.loc, "", map[string]bool{}, 0, 0
 		cmd := m.load(1 - m.active)
 		return m, cmd
 	case "ctrl+r":
@@ -483,9 +568,29 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeChoice
 	case "f12", "q":
-		return m, tea.Quit
+		return m, m.quit()
 	}
 	return m, nil
+}
+
+// quit leaves cnc, asking first while something is still running: quitting
+// stops rclone, which cuts a copy, move or sync off half way.
+func (m *model) quit() tea.Cmd {
+	n := m.running()
+	if n == 0 {
+		return tea.Quit
+	}
+	m.question = fmt.Sprintf("%s still running. Quit and stop %s?", plural(n, "job is", "jobs are"), map[bool]string{true: "it", false: "them"}[n == 1])
+	m.mode = modeConfirm
+	m.onConfirm = func(m *model) tea.Cmd { return tea.Quit }
+	return nil
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 func (m *model) startPrompt(md mode, prompt, value string, then func(*model, string) tea.Cmd) {
@@ -543,7 +648,7 @@ func (m *model) goUp(i int) tea.Cmd {
 		return nil
 	}
 	from := p.loc.Base()
-	p.loc, p.filter, p.marked = parent, "", map[string]bool{}
+	p.loc, p.filter, p.marked, p.cursor, p.top = parent, "", map[string]bool{}, 0, 0
 	cmd := m.load(i)
 	return tea.Sequence(cmd, func() tea.Msg { return selectMsg{i, from} })
 }
@@ -587,6 +692,63 @@ func (m *model) startJob(desc string, id int64, err error) {
 	m.progress = true // like Norton Commander: show what is happening
 }
 
+// clashes lists the entries whose name is already taken in names.
+func clashes(ts []Entry, existing []Entry) []Entry {
+	have := map[string]bool{}
+	for _, e := range existing {
+		have[e.Name] = true
+	}
+	var out []Entry
+	for _, e := range ts {
+		if have[e.Name] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// replaceNote is how the question warns about names already taken.
+func replaceNote(cl []Entry, where string) string {
+	if len(cl) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" %s already in %s and will be replaced (folders are merged).", describeTaken(cl), where)
+}
+
+func describeTaken(es []Entry) string {
+	if len(es) == 1 {
+		return describe(es) + " is"
+	}
+	return describe(es) + " are"
+}
+
+// intoItself says why a folder cannot go into the other pane's folder.
+func intoItself(p *panel, ts []Entry, dst Location) string {
+	for _, e := range ts {
+		if e.Dir && dst.Inside(p.loc.Join(e.Name)) {
+			return "cannot put “" + e.Name + "” inside itself"
+		}
+	}
+	return ""
+}
+
+// source is where a copy reads an entry from. A link is followed: a
+// folder kept in the cloud is read straight from the cloud, any other
+// link from what it points to.
+func (m *model) source(p *panel, e Entry) Location {
+	l := p.loc.Join(e.Name)
+	if !l.Local() || !e.Link {
+		return l
+	}
+	if c, ok := cloudOf(l.Path, m.remotes); ok {
+		return c
+	}
+	if real, err := filepath.EvalSymlinks(l.Path); err == nil {
+		return Location{"", real}
+	}
+	return l
+}
+
 func (m *model) copyMarked() tea.Cmd {
 	p, o := m.pane(), m.other()
 	ts := p.targets()
@@ -597,12 +759,74 @@ func (m *model) copyMarked() tea.Cmd {
 		m.say("both panes show the same folder")
 		return nil
 	}
-	for _, e := range ts {
-		id, err := Copy(m.rc, p.loc.Join(e.Name), e.Dir, o.loc)
-		m.startJob("copy "+e.Name+" → "+o.loc.String(), id, err)
+	if why := intoItself(p, ts, o.loc); why != "" {
+		m.say(why)
+		return nil
 	}
-	p.marked = map[string]bool{}
-	return nil
+	replace := map[string]bool{}
+	for _, e := range clashes(ts, o.all) {
+		replace[e.Name] = true
+	}
+	start := func(m *model) tea.Cmd {
+		for _, e := range ts {
+			src := m.source(p, e)
+			id, err := copyAs(m.rc, src, e.Dir, o.loc.Join(e.Name), replace[e.Name])
+			m.startJob("copy "+e.Name+" → "+o.loc.String(), id, err)
+		}
+		p.marked = map[string]bool{}
+		return nil
+	}
+	if cl := clashes(ts, o.all); len(cl) > 0 {
+		m.question = "Copy " + describe(ts) + " to " + o.loc.String() + "?" + replaceNote(cl, o.loc.String())
+		m.mode = modeConfirm
+		m.onConfirm = start
+		return nil
+	}
+	return start(m)
+}
+
+// copyAs copies a file or folder to the full new location target.
+// replace: the file there was confirmed to be replaced, so it is copied
+// even when rclone would call it unchanged (same size and time).
+func copyAs(rc *RC, src Location, isDir bool, target Location, replace bool) (int64, error) {
+	if isDir {
+		return rc.Async("sync/copy", map[string]any{
+			"srcFs": src.fs() + src.remote(), "dstFs": target.fs() + target.remote(), "createEmptySrcDirs": true,
+		})
+	}
+	in := map[string]any{
+		"srcFs": src.fs(), "srcRemote": src.remote(), "dstFs": target.fs(), "dstRemote": target.remote(),
+	}
+	if replace {
+		in["_config"] = map[string]any{"IgnoreTimes": true}
+	}
+	return rc.Async("operations/copyfile", in)
+}
+
+// moveLink moves a link itself (not what it points to) and keeps the
+// record of a folder kept in the cloud pointing at it.
+func moveLink(from, to string) error {
+	if _, err := os.Lstat(to); err == nil {
+		return fmt.Errorf("%s already exists", filepath.Base(to))
+	}
+	if err := os.Rename(from, to); err != nil {
+		target, rerr := os.Readlink(from)
+		if rerr != nil {
+			return err
+		}
+		if err := os.Symlink(target, to); err != nil { // another disk: make it again there
+			return err
+		}
+		if err := os.Remove(from); err != nil {
+			return err
+		}
+	}
+	return UpdatePairs(func(ps []SyncPair) []SyncPair {
+		if i := FindLink(ps, from); i >= 0 {
+			ps[i].Path1 = to
+		}
+		return ps
+	})
 }
 
 func (m *model) moveMarked() tea.Cmd {
@@ -611,15 +835,40 @@ func (m *model) moveMarked() tea.Cmd {
 	if len(ts) == 0 || p.loc == o.loc {
 		return nil
 	}
-	m.question = fmt.Sprintf("Move %s to %s?", describe(ts), o.loc)
+	if why := intoItself(p, ts, o.loc); why != "" {
+		m.say(why)
+		return nil
+	}
+	for _, e := range ts {
+		if e.Link && !o.loc.Local() {
+			m.say("“" + e.Name + "” is a link: move it on this computer, or copy what it holds with F5")
+			return nil
+		}
+	}
+	cl := clashes(ts, o.all)
+	replace := map[string]bool{}
+	for _, e := range cl {
+		replace[e.Name] = true
+	}
+	m.question = fmt.Sprintf("Move %s to %s?", describe(ts), o.loc) + replaceNote(cl, o.loc.String())
 	m.mode = modeConfirm
 	m.onConfirm = func(m *model) tea.Cmd {
+		var errs []string
 		for _, e := range ts {
-			id, err := Move(m.rc, p.loc.Join(e.Name), e.Dir, o.loc, false)
+			if e.Link {
+				if err := moveLink(p.loc.Join(e.Name).Path, o.loc.Join(e.Name).Path); err != nil {
+					errs = append(errs, e.Name+": "+err.Error())
+				}
+				continue
+			}
+			id, err := Move(m.rc, p.loc.Join(e.Name), e.Dir, o.loc, false, replace[e.Name])
 			m.startJob("move "+e.Name+" → "+o.loc.String(), id, err)
 		}
 		p.marked = map[string]bool{}
-		return nil
+		if len(errs) > 0 {
+			m.say("error: " + strings.Join(errs, "; "))
+		}
+		return m.reloadAll()
 	}
 	return nil
 }
@@ -633,16 +882,54 @@ func (m *model) deleteMarked() tea.Cmd {
 	where := "from this computer"
 	if !p.loc.Local() {
 		where = "from " + p.loc.Remote
+	} else if c, ok := cloudOf(p.loc.Path, m.remotes); ok {
+		// A folder kept in the cloud, or the mount itself: deleting here
+		// deletes in the cloud.
+		where = "from " + c.Remote + " (this folder is in the cloud)"
 	}
-	m.question = fmt.Sprintf("Delete %s %s? This cannot be undone.", describe(ts), where)
+	var links, rest []Entry
+	for _, e := range ts {
+		if p.loc.Local() && e.Link {
+			links = append(links, e)
+		} else {
+			rest = append(rest, e)
+		}
+	}
+	switch {
+	case len(rest) == 0:
+		m.question = fmt.Sprintf("Remove the link %s? What it points to is not touched.", describe(links))
+	case len(links) == 0:
+		m.question = fmt.Sprintf("Delete %s %s? This cannot be undone.", describe(rest), where)
+	default:
+		m.question = fmt.Sprintf("Delete %s %s and remove %s (links only)? This cannot be undone.", describe(rest), where, plural(len(links), "link", "links"))
+	}
 	m.mode = modeConfirm
 	m.onConfirm = func(m *model) tea.Cmd {
-		for _, e := range ts {
+		var errs []string
+		for _, e := range links {
+			// Only the link: following it would delete the folder it
+			// points to, in the cloud for a folder kept there.
+			path := p.loc.Join(e.Name).Path
+			if err := os.Remove(path); err != nil {
+				errs = append(errs, e.Name+": "+err.Error())
+				continue
+			}
+			UpdatePairs(func(ps []SyncPair) []SyncPair {
+				if i := FindLink(ps, path); i >= 0 {
+					ps = append(ps[:i], ps[i+1:]...)
+				}
+				return ps
+			})
+		}
+		for _, e := range rest {
 			id, err := Delete(m.rc, p.loc.Join(e.Name), e.Dir)
 			m.startJob("delete "+e.Name, id, err)
 		}
 		p.marked = map[string]bool{}
-		return nil
+		if len(errs) > 0 {
+			m.say("error: " + strings.Join(errs, "; "))
+		}
+		return m.reloadAll()
 	}
 	return nil
 }
@@ -654,12 +941,40 @@ func (m *model) rename() tea.Cmd {
 		return nil
 	}
 	m.startPrompt(modeInput, "rename to: ", e.Name, func(m *model, name string) tea.Cmd {
-		if name == e.Name || strings.Contains(name, "/") {
+		if name == e.Name || strings.Contains(name, "/") || name == "." || name == ".." {
 			return nil
 		}
-		id, err := Move(m.rc, p.loc.Join(e.Name), e.Dir, p.loc.Join(name), true)
-		m.startJob("rename "+e.Name+" → "+name, id, err)
-		return nil
+		taken := false
+		for _, x := range p.all {
+			taken = taken || x.Name == name
+		}
+		do := func(m *model) tea.Cmd {
+			if p.loc.Local() && e.Link {
+				if err := moveLink(p.loc.Join(e.Name).Path, p.loc.Join(name).Path); err != nil {
+					m.say("error: " + err.Error())
+				}
+				return m.reloadAll()
+			}
+			id, err := Move(m.rc, p.loc.Join(e.Name), e.Dir, p.loc.Join(name), true, taken)
+			m.startJob("rename "+e.Name+" → "+name, id, err)
+			return nil
+		}
+		for _, x := range p.all {
+			if x.Name == name {
+				if p.loc.Local() && e.Link {
+					m.say("“" + name + "” already exists")
+					return nil
+				}
+				m.question = fmt.Sprintf("“%s” already exists. Replace it with “%s”?", name, e.Name)
+				if x.Dir || e.Dir {
+					m.question = fmt.Sprintf("“%s” already exists. Merge “%s” into it, replacing files with the same name?", name, e.Name)
+				}
+				m.mode = modeConfirm
+				m.onConfirm = do
+				return nil
+			}
+		}
+		return do(m)
 	})
 	return nil
 }
@@ -685,7 +1000,7 @@ func (m *model) toggleSync() tea.Cmd {
 	}
 	m.mode = modeConfirm
 	m.onConfirm = func(m *model) tea.Cmd {
-		on, err := ToggleSync(a, b)
+		on, pair, err := ToggleSync(a, b)
 		if err != nil {
 			m.say("error: " + err.Error())
 			return nil
@@ -694,7 +1009,7 @@ func (m *model) toggleSync() tea.Cmd {
 			m.say("stopped syncing " + a.String() + " ⇄ " + b.String())
 			return m.reloadAll()
 		}
-		m.syncNow(LoadPairs()[FindPair(LoadPairs(), a, b)])
+		m.syncNow(pair)
 		return m.reloadAll()
 	}
 	return nil
@@ -717,19 +1032,11 @@ func short(spec string) string {
 	return spec
 }
 
-func runSyncCmd() tea.Cmd {
-	return func() tea.Msg {
-		err := RunSync(func(string) {})
-		if err != nil {
-			return flashMsg("sync finished with errors: see `cnc sync` or ~/.config/cnc/sync.json")
-		}
-		return flashMsg("sync done")
-	}
-}
-
 // openWith opens the file under the cursor: prog "" picks an app by the
 // kind of file (in its own window), otherwise prog runs inside cnc's
-// terminal (pager, editor). Cloud files are downloaded first.
+// terminal (pager, editor). Cloud files are downloaded first. An edit
+// always reaches the cloud: through the mount when there is one, or by
+// uploading the changed copy when the editor closes.
 func (m *model) openWith(prog string) tea.Cmd {
 	p := m.pane()
 	e := p.current()
@@ -738,15 +1045,16 @@ func (m *model) openWith(prog string) tea.Cmd {
 	}
 	loc := p.loc.Join(e.Name)
 	k := kindOf(e.Name)
+	editing := prog != "" && prog == editor()
 	switch {
 	case prog == "" && k == kindText:
 		prog = pager()
 	case prog == pager() && k != kindText && k != kindOther:
 		prog = "" // F3 on a photo, a video or a PDF: show it in its app
 	}
-	open := func(path string) tea.Msg {
+	open := func(path string, upload *Location) tea.Msg {
 		if prog != "" {
-			return execMsg{prog, path}
+			return execMsg{prog, path, upload}
 		}
 		cmd, err := launch(appCommand(path, k))
 		if err != nil {
@@ -757,22 +1065,60 @@ func (m *model) openWith(prog string) tea.Cmd {
 		}
 		return flashMsg("opened " + e.Name)
 	}
+	if editing {
+		// Through the mount, saving writes to the cloud.
+		if loc.Local() {
+			return func() tea.Msg { return open(loc.Path, nil) }
+		}
+		if mounted(loc.Remote) {
+			path := loc.MountPath()
+			return func() tea.Msg { return open(path, nil) }
+		}
+	}
 	// A folder kept in the cloud is read through the mount; playing from
 	// there stutters, so fetch the file whole first, like any cloud file.
 	if loc.Local() && e.InCloud && !e.Cached {
-		if c, ok := cloudOf(p.loc.Path, m.rc.Remotes()); ok {
+		if c, ok := cloudOf(p.loc.Path, m.remotes); ok {
 			loc = c.Join(e.Name)
 		}
 	}
 	if loc.Local() {
-		return func() tea.Msg { return open(loc.Path) }
+		return func() tea.Msg { return open(loc.Path, nil) }
 	}
-	if haveTempCopy(loc, e.Size) {
-		path := tempCopyPath(loc)
-		return func() tea.Msg { return open(path) }
+	var upload *Location
+	if editing {
+		up := loc
+		upload = &up
 	}
 	dst := tempCopyPath(loc)
-	os.MkdirAll(filepath.Dir(dst), 0o700)
+	ready := func(path string) tea.Msg {
+		// A copy opened in an app is read-only, so the app says it cannot
+		// save there instead of an edit quietly staying in the copy. The
+		// editor gets a writable copy: it is uploaded when it closes.
+		mode := os.FileMode(0o400)
+		if editing {
+			mode = 0o600
+		}
+		os.Chmod(path, mode)
+		return open(path, upload)
+	}
+	if haveTempCopy(loc, e.Size, e.ModTime) {
+		return func() tea.Msg { return ready(dst) }
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		m.say("error: " + err.Error())
+		return nil
+	}
+	if err := roomFor(filepath.Dir(dst), e.Size); err != nil {
+		m.say(err.Error())
+		return nil
+	}
+	if st, err := os.Stat(dst); err == nil && st.Mode().Perm()&0o200 != 0 && st.ModTime().After(e.ModTime.Add(2*time.Second)) {
+		// An edit whose upload failed: keep it aside, never overwrite it.
+		os.Rename(dst, dst+".unsent-edit")
+		m.say("an earlier edit that did not reach the cloud is kept as " + dst + ".unsent-edit")
+	}
+	os.Remove(dst) // an older read-only copy would block the download
 	id, err := m.rc.Async("operations/copyfile", map[string]any{
 		"srcFs": loc.fs(), "srcRemote": loc.remote(), "dstFs": "/", "dstRemote": strings.TrimPrefix(dst, "/"),
 	})
@@ -782,7 +1128,7 @@ func (m *model) openWith(prog string) tea.Cmd {
 			if !ok {
 				return nil
 			}
-			return func() tea.Msg { return open(dst) }
+			return func() tea.Msg { return ready(dst) }
 		}
 	}
 	return nil
@@ -794,22 +1140,17 @@ type playerMsg struct {
 	name string
 }
 
-type execMsg struct{ prog, path string }
+// execMsg runs prog on path inside cnc's terminal; upload is where the
+// file goes back to when it is a downloaded copy that may be edited.
+type execMsg struct {
+	prog, path string
+	upload     *Location
+}
 
-func localCopy(rc *RC, l Location) (string, error) {
-	if l.Local() {
-		return l.Path, nil
-	}
-	if mp := l.MountPath(); mounted(l.Remote) {
-		return mp, nil
-	}
-	dir := filepath.Join(os.TempDir(), "cnc")
-	os.MkdirAll(dir, 0o700)
-	dst := filepath.Join(dir, l.Base())
-	err := rc.Call("operations/copyfile", map[string]any{
-		"srcFs": l.fs(), "srcRemote": l.remote(), "dstFs": "/", "dstRemote": strings.TrimPrefix(dst, "/"),
-	}, nil)
-	return dst, err
+// editedMsg: a downloaded copy was changed in the editor.
+type editedMsg struct {
+	path string
+	dst  Location
 }
 
 func mounted(remote string) bool {
@@ -817,11 +1158,13 @@ func mounted(remote string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(data), " "+mountDir(remote)+" fuse.rclone ")
+	// /proc/self/mounts writes spaces, tabs and backslashes as octal escapes.
+	dir := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`).Replace(mountDir(remote))
+	return strings.Contains(string(data), " "+dir+" fuse.rclone ")
 }
 
 func pager() string {
-	if p := os.Getenv("PAGER"); p != "" {
+	if p := strings.TrimSpace(os.Getenv("PAGER")); p != "" {
 		return p
 	}
 	return "less"
@@ -829,7 +1172,7 @@ func pager() string {
 
 func editor() string {
 	for _, v := range []string{"VISUAL", "EDITOR"} {
-		if e := os.Getenv(v); e != "" {
+		if e := strings.TrimSpace(os.Getenv(v)); e != "" {
 			return e
 		}
 	}
@@ -852,8 +1195,10 @@ func (m *model) command(line string) tea.Cmd {
 	}
 	arg := strings.TrimSpace(strings.TrimPrefix(line, f[0]))
 	switch f[0] {
-	case "q", "q!", "qa", "quit", "wq", "x":
+	case "q!", "qa!":
 		return tea.Quit
+	case "q", "qa", "quit", "wq", "x":
+		return m.quit()
 	case "cd":
 		p := m.pane()
 		switch {
@@ -876,12 +1221,16 @@ func (m *model) command(line string) tea.Cmd {
 			return m.mkdir(arg)
 		}
 	case "sync":
-		ps := LoadPairs()
-		if len(ps) == 0 {
-			m.say("nothing to sync yet: open two folders and press F9")
-		}
-		for _, p := range ps {
+		n := 0
+		for _, p := range LoadPairs() {
+			if p.Mode == "link" {
+				continue // a folder kept in the cloud is the cloud folder
+			}
 			m.syncNow(p)
+			n++
+		}
+		if n == 0 {
+			m.say("nothing to sync yet: open two folders and press F9")
 		}
 	case "drive", "d":
 		if arg != "" {
@@ -988,7 +1337,7 @@ func (m model) statusLine() string {
 	case modeCommand, modeFilter, modeInput:
 		left = badge.Background(lipgloss.Color(m.th.Yellow)).Render(map[mode]string{modeCommand: " COMMAND ", modeFilter: " FILTER ", modeInput: " INPUT "}[m.mode]) + " " + m.input.View()
 	case modeConfirm:
-		left = badge.Background(lipgloss.Color(m.th.Red)).Render(" CONFIRM ") + " " + s.fg.Render(m.question) + s.dim.Render("  y / n")
+		left = badge.Background(lipgloss.Color(m.th.Red)).Render(" CONFIRM ") + " " + s.fg.Render(m.question) + s.dim.Render("  y Enter yes · n Esc no")
 	case modeChoice:
 		left = badge.Background(lipgloss.Color(m.th.Yellow)).Render(" SYNC ") + " " +
 			s.accent.Render("1") + s.fg.Render(" two-way, both keep everything   ") +
@@ -1052,17 +1401,17 @@ func (m model) helpView() string {
 		title("Moving"),
 		h("j k  ↓ ↑", "down / up"), h("h ← Backspace", "parent folder"), h("l → Enter", "open folder or file"),
 		h("gg G", "first / last"), h("Ctrl+d / u", "half a page"), h("Tab", "other pane"),
-		h("/", "filter as you type"), h("F10 Alt+1/2", "disk or cloud, link one"), h("=", "same folder both sides"), h("T", "terminal here (ssh on SFTP)"),
+		h("/", "filter as you type"), h("F10 D Alt+1/2", "disk or cloud, link one"), h("=", "same folder both sides"), h("T", "terminal here (ssh on SFTP)"),
 		h("Ctrl+r", "refresh"), h("F11 w", "background jobs"),
 		"",
 		title("Commands"),
 		h(":cd path", "~/…, /…, icloud:Docs"), h(":mkdir name", "new folder"), h(":sync", "sync now"),
-		h(":drive icloud", "pane to a cloud"), h(":q F12 q", "quit"),
+		h(":drive icloud", "pane to a cloud"), h(":login", "link a cloud"), h(":q F12 q", "quit"),
 	}
 	right := []string{
 		title("Files") + s.dim.Render("  marked, else the cursor"),
 		h("Space Insert", "mark · * invert · Esc"), h("F5 c yy", "copy to other pane"), h("F6 m", "move to other pane"),
-		h("F2 r", "rename"), h("F7 n", "new folder"), h("F8 dd Del", "delete (asks first)"),
+		h("F2 r ⇧F6", "rename"), h("F7 n", "new folder"), h("F8 dd Del", "delete (asks first)"),
 		h("Enter o", "open: video/music mpv, photos imv"), h("F3 v F4 e", "view / edit text"), h("X", "close the opened app"),
 		h("F9 s", "sync: 1 two-way, 2 keep in right"), h("p / u", "download here / free space"),
 		"",
@@ -1200,7 +1549,7 @@ func (m model) progressView() string {
 		return st.Render(label)
 	}
 	lines = append(lines, lipgloss.PlaceHorizontal(w, lipgloss.Center,
-		btn("b  Background", false)+"   "+btn("Esc  Cancel", true)))
+		btn("b F11  Background", false)+"   "+btn("Esc  Cancel", true)))
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(m.th.Accent)).
 		Padding(1, 2).Width(w + 4).Render(strings.Join(lines, "\n"))
 }
@@ -1257,8 +1606,13 @@ func serviceIcon(typ string) string {
 
 // ---------- keep it in the cloud (F9, 2) ----------
 
+// keepMsg: the folder was checked and can be kept in the cloud.
+type keepMsg struct{ src, dst Location }
+
 // keepInCloud moves the left folder into the right (cloud) folder, checks
-// the copy, and leaves a link in its place.
+// the copy, and leaves a link in its place. An empty cloud folder takes
+// the files itself; otherwise they go into a new folder of the same name
+// inside it, so nothing already there ends up in the local folder.
 func (m *model) keepInCloud() tea.Cmd {
 	src, dst := m.panes[0].loc, m.panes[1].loc
 	switch {
@@ -1271,72 +1625,128 @@ func (m *model) keepInCloud() tea.Cmd {
 	case !mounted(dst.Remote):
 		m.say(dst.Remote + " is not mounted yet: run cnc setup " + dst.Remote)
 		return nil
+	case src.Path == "/" || src.Path == os.Getenv("HOME"):
+		m.say("pick a folder inside your home folder, not " + src.String() + " itself")
+		return nil
 	}
-	if _, linked := cloudOf(src.Path, m.rc.Remotes()); linked {
+	if _, linked := cloudOf(src.Path, m.remotes); linked {
 		m.say(src.String() + " is already kept in the cloud")
 		return nil
+	}
+	for _, r := range m.remotes {
+		if (Location{"", mountDir(r)}).Inside(src) {
+			m.say(src.String() + " holds the " + r + " mount: pick a folder inside it")
+			return nil
+		}
+	}
+	if FindPair(LoadPairs(), src, Location{}) >= 0 {
+		m.say(src.String() + " is synced two-way: stop that first (F9)")
+		return nil
+	}
+	right := m.panes[1]
+	if right.loading || right.err != "" {
+		m.say("wait until the right pane is listed")
+		return nil
+	}
+	if len(right.all) > 0 {
+		dst = dst.Join(src.Base())
+		for _, e := range right.all {
+			if e.Name == src.Base() {
+				m.say(dst.String() + " already exists: open it, or an empty folder, in the right pane")
+				return nil
+			}
+		}
 	}
 	m.question = fmt.Sprintf("Copy everything in %s to %s, check it, then delete it here and leave a link?", src, dst)
 	m.mode = modeConfirm
 	m.onConfirm = func(m *model) tea.Cmd {
-		id, err := m.rc.Async("sync/copy", map[string]any{"srcFs": src.Path, "dstFs": dst.fs() + dst.remote(), "createEmptySrcDirs": true})
-		m.startJob("upload "+src.String()+" → "+dst.String(), id, err)
+		m.say("looking through " + src.String() + "…")
+		return func() tea.Msg {
+			if bad := keepProblems(src.Path); len(bad) > 0 {
+				return errMsg{fmt.Errorf("cannot keep it in the cloud, nothing was changed: %s", strings.Join(bad, "; "))}
+			}
+			return keepMsg{src, dst}
+		}
+	}
+	return nil
+}
+
+// startKeep uploads, checks, and swaps the folder for a link.
+func (m *model) startKeep(src, dst Location) tea.Cmd {
+	id, err := m.rc.Async("sync/copy", map[string]any{"srcFs": src.Path, "dstFs": dst.fs() + dst.remote(), "createEmptySrcDirs": true})
+	m.startJob("upload "+src.String()+" → "+dst.String(), id, err)
+	if err != nil {
+		return nil
+	}
+	m.jobs[len(m.jobs)-1].then = func(m *model, ok bool, _ JobStatus) tea.Cmd {
+		if !ok {
+			return func() tea.Msg { return flashMsg("upload failed: nothing was deleted here") }
+		}
+		id, err := m.rc.Async("operations/check", map[string]any{"srcFs": src.Path, "dstFs": dst.fs() + dst.remote(), "oneWay": true})
+		m.startJob("check "+src.String()+" against "+dst.String(), id, err)
 		if err != nil {
 			return nil
 		}
-		m.jobs[len(m.jobs)-1].then = func(m *model, ok bool, _ JobStatus) tea.Cmd {
-			if !ok {
-				return func() tea.Msg { return flashMsg("upload failed: nothing was deleted here") }
-			}
-			id, err := m.rc.Async("operations/check", map[string]any{"srcFs": src.Path, "dstFs": dst.fs() + dst.remote(), "oneWay": true})
-			m.startJob("check "+src.String()+" against "+dst.String(), id, err)
-			if err != nil {
-				return nil
-			}
-			m.jobs[len(m.jobs)-1].then = func(m *model, ok bool, st JobStatus) tea.Cmd {
-				if !ok || (st.Output.Success != nil && !*st.Output.Success) {
-					return func() tea.Msg {
-						return flashMsg("the cloud copy does not match yet: nothing was deleted here. Try F9 again later")
-					}
-				}
+		m.jobs[len(m.jobs)-1].then = func(m *model, ok bool, st JobStatus) tea.Cmd {
+			if !ok || (st.Output.Success != nil && !*st.Output.Success) {
 				return func() tea.Msg {
-					if err := swapToLink(src, dst); err != nil {
-						return errMsg{err}
-					}
-					ps := LoadPairs()
-					ps = append(ps, SyncPair{Path1: src.Path, Path2: dst.Spec(), Mode: "link", Ready: true, LastRun: time.Now()})
-					SavePairs(ps)
-					return doneMsg{text: src.String() + " now lives in " + dst.String() + " · p downloads here, u frees space"}
+					return flashMsg("the cloud copy does not match yet: nothing was deleted here. Try F9 again later")
 				}
 			}
-			return nil
+			return func() tea.Msg {
+				if err := swapToLink(src, dst); err != nil {
+					return errMsg{err}
+				}
+				UpdatePairs(func(ps []SyncPair) []SyncPair {
+					return append(ps, SyncPair{Path1: src.Path, Path2: dst.Spec(), Mode: "link", Ready: true, LastRun: time.Now()})
+				})
+				return doneMsg{text: src.String() + " now lives in " + dst.String() + " · p downloads here, u frees space"}
+			}
 		}
 		return nil
 	}
 	return nil
 }
 
+// cloudFor is where a local entry lives in the cloud: inside a folder kept
+// there, or a link to one.
+func (m *model) cloudFor(p *panel, e Entry) (Location, bool) {
+	if !p.loc.Local() {
+		return p.loc.Join(e.Name), true
+	}
+	if c, ok := cloudOf(p.loc.Path, m.remotes); ok {
+		return c.Join(e.Name), true
+	}
+	if e.Link {
+		return cloudOf(p.loc.Join(e.Name).Path, m.remotes)
+	}
+	return Location{}, false
+}
+
 // pin downloads the marked files (or the one under the cursor) so they
 // stay on this computer.
 func (m *model) pin() tea.Cmd {
 	p := m.pane()
-	if !p.loc.Local() && !mounted(p.loc.Remote) {
-		m.say(p.loc.Remote + " is not mounted: run cnc setup " + p.loc.Remote)
-		return nil
-	}
 	var paths []string
+	var names []Entry
 	for _, e := range p.targets() {
-		if p.loc.Local() && !e.InCloud && !e.Dir {
-			continue // already a real local file
+		c, ok := m.cloudFor(p, e)
+		if !ok {
+			continue // a real local file: already here
 		}
-		paths = append(paths, p.loc.Join(e.Name).MountPath())
+		if !mounted(c.Remote) {
+			m.say(c.Remote + " is not mounted: run cnc setup " + c.Remote)
+			return nil
+		}
+		paths = append(paths, c.MountPath())
+		names = append(names, e)
 	}
 	if len(paths) == 0 {
 		m.say("nothing to download: these files are already here")
 		return nil
 	}
 	lj := Pin(paths)
-	m.jobs = append(m.jobs, &job{verb: "download", desc: "download " + describe(p.targets()) + " to this computer", lj: lj})
+	m.jobs = append(m.jobs, &job{verb: "download", desc: "download " + describe(names) + " to this computer", lj: lj})
 	m.progress = true
 	p.marked = map[string]bool{}
 	return nil
@@ -1345,26 +1755,29 @@ func (m *model) pin() tea.Cmd {
 // unpin frees the downloaded copies, keeping them in the cloud.
 func (m *model) unpin() tea.Cmd {
 	p := m.pane()
-	var cloud Location
-	if p.loc.Local() {
-		c, ok := cloudOf(p.loc.Path, m.rc.Remotes())
+	var items []Location
+	var names []Entry
+	remote := ""
+	for _, e := range p.targets() {
+		c, ok := m.cloudFor(p, e)
 		if !ok {
-			m.say("these files are not in a cloud: u frees cloud files only")
+			continue
+		}
+		if remote != "" && c.Remote != remote {
+			m.say("free files of one cloud at a time")
 			return nil
 		}
-		cloud = c
-	} else {
-		cloud = p.loc
+		remote = c.Remote
+		items = append(items, c)
+		names = append(names, e)
 	}
-	ts := p.targets()
-	var items []Location
-	for _, e := range ts {
-		items = append(items, cloud.Join(e.Name))
+	if len(items) == 0 {
+		m.say("these files are not in a cloud: u frees cloud files only")
+		return nil
 	}
-	m.question = fmt.Sprintf("Free the space of %s on this computer? It stays in %s.", describe(ts), cloud.Remote)
+	m.question = fmt.Sprintf("Free the space of %s on this computer? It stays in %s.", describe(names), remote)
 	m.mode = modeConfirm
 	m.onConfirm = func(m *model) tea.Cmd {
-		remote := cloud.Remote
 		p.marked = map[string]bool{}
 		return func() tea.Msg {
 			if err := Unpin(remote, items); err != nil {

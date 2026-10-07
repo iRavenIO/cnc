@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -49,9 +51,70 @@ func cachedIn(cloud Location, names []string) map[string]bool {
 	return out
 }
 
+// keepProblems lists what in a folder cannot be kept in the cloud safely:
+// links (rclone does not copy them, so they would be lost) and other disks
+// mounted inside it (they would be uploaded, and are not ours to delete).
+func keepProblems(dir string) []string {
+	root, err := os.Stat(dir)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	dev := root.Sys().(*syscall.Stat_t).Dev
+	var out []string
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if len(out) >= 5 {
+			return filepath.SkipAll
+		}
+		if err != nil {
+			out = append(out, p+": "+err.Error())
+			return nil
+		}
+		switch {
+		case d.Type()&os.ModeSymlink != 0:
+			out = append(out, p+" is a link")
+		case d.IsDir() && p != dir:
+			if st, err := os.Stat(p); err == nil && st.Sys().(*syscall.Stat_t).Dev != dev {
+				out = append(out, p+" is another disk")
+				return filepath.SkipDir
+			}
+		case !d.IsDir() && !d.Type().IsRegular():
+			out = append(out, p+" is not a regular file")
+		}
+		return nil
+	})
+	return out
+}
+
+// sameFiles checks that every file under local is in the cloud folder,
+// seen through the mount, with the same size.
+func sameFiles(local, mount string) error {
+	return filepath.WalkDir(local, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(local, p)
+		if d.Type()&os.ModeSymlink != 0 || (!d.IsDir() && !d.Type().IsRegular()) {
+			return fmt.Errorf("%s is not a regular file", rel)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st, err := os.Stat(filepath.Join(mount, rel))
+		if err != nil || st.Size() != info.Size() {
+			return fmt.Errorf("%s is not in the cloud yet", rel)
+		}
+		return nil
+	})
+}
+
 // swapToLink replaces the local folder by a link to its copy in the
 // cloud mount, then deletes the old local files. It only runs after the
-// copy has been checked.
+// copy has been checked, and checks again after the folder is moved
+// aside, so nothing written in between is lost.
 func swapToLink(local Location, cloud Location) error {
 	if !mounted(cloud.Remote) {
 		return fmt.Errorf("%s is not mounted: run cnc setup %s", cloud.Remote, cloud.Remote)
@@ -64,8 +127,12 @@ func swapToLink(local Location, cloud Location) error {
 	if err := os.Rename(local.Path, old); err != nil {
 		return err
 	}
-	if err := os.Symlink(target, local.Path); err != nil {
+	if err := sameFiles(old, target); err != nil {
 		os.Rename(old, local.Path) // put it back as it was
+		return fmt.Errorf("nothing was deleted here: %v; try F9 again", err)
+	}
+	if err := os.Symlink(target, local.Path); err != nil {
+		os.Rename(old, local.Path)
 		return err
 	}
 	return os.RemoveAll(old)
@@ -101,23 +168,30 @@ func (j *localJob) snapshot() (Stats, bool, error) {
 
 // Pin downloads files (or whole folders) through the mount, so they stay
 // on this computer.
+// The folders are walked in the background too: through a cloud mount
+// that takes a while.
 func Pin(paths []string) *localJob {
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &localJob{cancel: cancel}
-	var files []string
-	for _, p := range paths {
-		filepath.WalkDir(p, func(f string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				if info, err := d.Info(); err == nil {
-					files = append(files, f)
-					j.total += info.Size()
-				}
-			}
-			return nil
-		})
-	}
-	j.nfiles = len(files)
 	go func() {
+		var files []string
+		for _, p := range paths {
+			filepath.WalkDir(p, func(f string, d fs.DirEntry, err error) error {
+				if ctx.Err() != nil {
+					return filepath.SkipAll
+				}
+				if err == nil && d.Type().IsRegular() {
+					if info, err := d.Info(); err == nil {
+						files = append(files, f)
+						j.mu.Lock()
+						j.total += info.Size()
+						j.nfiles++
+						j.mu.Unlock()
+					}
+				}
+				return nil
+			})
+		}
 		buf := make([]byte, 1<<20)
 		var err error
 		for _, f := range files {
@@ -178,11 +252,46 @@ func Unpin(remote string, items []Location) error {
 	if mounted(remote) {
 		return fmt.Errorf("a file in %s is still open; close it and try again", mountDir(remote))
 	}
+	// The mount is stopped now, so the cache is settled. A file changed
+	// here and not uploaded yet exists only in the cache: never free it.
 	for _, it := range items {
-		os.RemoveAll(vfsCacheDir(it))
-		os.RemoveAll(vfsMetaDir(it))
+		if f := dirtyIn(vfsMetaDir(it)); f != "" {
+			return fmt.Errorf("%s has changes that are not in the cloud yet; free it once they are uploaded", f)
+		}
+	}
+	for _, it := range items {
+		if err := os.RemoveAll(vfsCacheDir(it)); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(vfsMetaDir(it)); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// dirtyIn returns the first file under a vfsMeta path (a file or a folder)
+// that rclone still has to upload, or "".
+func dirtyIn(meta string) string {
+	found := ""
+	filepath.WalkDir(meta, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || found != "" {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		var item struct {
+			Dirty bool `json:"Dirty"`
+		}
+		if json.Unmarshal(data, &item) == nil && item.Dirty {
+			found = filepath.Base(p)
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func vfsMetaDir(l Location) string {

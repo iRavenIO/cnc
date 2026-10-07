@@ -19,12 +19,62 @@ func fakeCloud(t *testing.T) (*RC, string) {
 	os.WriteFile(conf, []byte("[fake]\ntype = alias\nremote = "+cloud+"\n"), 0o600)
 	t.Setenv("RCLONE_CONFIG", conf)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // never the real sync.json
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	rc, err := StartRC()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(rc.Close)
 	return rc, cloud
+}
+
+// testModel is a commander with both panes listed, as after start.
+func testModel(t *testing.T, rc *RC, left, right Location) model {
+	t.Helper()
+	m := newModel(rc, left, right)
+	m.w, m.h = 120, 40
+	for i := range m.panes {
+		es, err := List(rc, m.panes[i].loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.panes[i].setEntries(es)
+	}
+	return m
+}
+
+func key(m model, k string) (model, tea.Cmd) {
+	var msg tea.KeyMsg
+	switch k {
+	case "enter":
+		msg = tea.KeyMsg{Type: tea.KeyEnter}
+	case "esc":
+		msg = tea.KeyMsg{Type: tea.KeyEsc}
+	default:
+		msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+	}
+	next, cmd := m.Update(msg)
+	return next.(model), cmd
+}
+
+// waitJobs waits for every rclone job the model started.
+func waitJobs(t *testing.T, m model) {
+	t.Helper()
+	for _, j := range m.jobs {
+		if j.lj == nil {
+			wait(t, m.rc, j.id, nil)
+		}
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func wait(t *testing.T, rc *RC, id int64, err error) {
@@ -105,7 +155,7 @@ func TestTwoWaySync(t *testing.T) {
 	local := t.TempDir()
 	os.WriteFile(filepath.Join(local, "from-pc.txt"), []byte("pc"), 0o644)
 	os.WriteFile(filepath.Join(cloud, "from-cloud.txt"), []byte("cloud"), 0o644)
-	if on, err := ToggleSync(Location{"", local}, Location{"fake", ""}); !on || err != nil {
+	if on, _, err := ToggleSync(Location{"", local}, Location{"fake", ""}); !on || err != nil {
 		t.Fatalf("toggle: %v %v", on, err)
 	}
 	if err := RunSync(func(string) {}); err != nil {
@@ -125,7 +175,7 @@ func TestTwoWaySync(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(local, "later.txt")); string(b) != "new" {
 		t.Fatal("cloud change did not sync back")
 	}
-	if on, _ := ToggleSync(Location{"", local}, Location{"fake", ""}); on || len(LoadPairs()) != 0 {
+	if on, _, _ := ToggleSync(Location{"", local}, Location{"fake", ""}); on || len(LoadPairs()) != 0 {
 		t.Fatal("toggle again should stop syncing")
 	}
 }
@@ -190,7 +240,7 @@ func TestSyncJobBetweenTwoClouds(t *testing.T) {
 	os.WriteFile(filepath.Join(cloudA, "a.txt"), []byte("A"), 0o644)
 	os.WriteFile(filepath.Join(cloudB, "b.txt"), []byte("B"), 0o644)
 	a, b := Location{"one", ""}, Location{"two", ""}
-	if on, err := ToggleSync(a, b); !on || err != nil {
+	if on, _, err := ToggleSync(a, b); !on || err != nil {
 		t.Fatal("toggle")
 	}
 	p := LoadPairs()[0]
@@ -264,7 +314,7 @@ func TestTerminalCommand(t *testing.T) {
 	}
 	defer rc.Close()
 	argv, err := terminalCommand(rc, Location{"box", "srv/it's here"})
-	want := []string{"ssh", "-t", "-p", "2222", "zero@zero2w", `cd 'srv/it'\''s here' 2>/dev/null; exec "$SHELL" -l`}
+	want := []string{"ssh", "-t", "-p", "2222", "--", "zero@zero2w", `cd 'srv/it'\''s here' 2>/dev/null; exec "${SHELL:-sh}" -l`}
 	if err != nil || strings.Join(argv, "|") != strings.Join(want, "|") {
 		t.Fatalf("sftp: %q %v", argv, err)
 	}
@@ -296,7 +346,7 @@ func TestKindsAndApps(t *testing.T) {
 	if argv := appCommand("/x/doc.zip", kindOther); argv[0] != "xdg-open" {
 		t.Fatalf("other: %v", argv)
 	}
-	if p := tempCopyPath(Location{"icloud", "Movies/a.mp4"}); !strings.HasSuffix(p, filepath.Join("cnc", "icloud", "Movies", "a.mp4")) {
+	if p := tempCopyPath(Location{"icloud", "Movies/a.mp4"}); !strings.HasSuffix(p, filepath.Join("cnc", "open", "icloud", "Movies", "a.mp4")) {
 		t.Fatalf("temp path: %s", p)
 	}
 }
@@ -347,6 +397,7 @@ func TestFunctionKeys(t *testing.T) {
 		t.Fatal("F11 again should hide it and leave the job running")
 	}
 
+	m.jobs = nil
 	if _, cmd := press(m, tea.KeyF12); cmd == nil {
 		t.Fatal("F12 should quit")
 	} else if _, ok := cmd().(tea.QuitMsg); !ok {
@@ -356,5 +407,348 @@ func TestFunctionKeys(t *testing.T) {
 		if _, ok := cmd().(tea.QuitMsg); ok {
 			t.Fatal("F10 must not quit any more")
 		}
+	}
+}
+
+// F8 on a link (a folder kept in the cloud) removes only the link: the
+// folder it points to, with everything in it, stays.
+func TestDeleteLinkKeepsTarget(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	target := t.TempDir()
+	os.WriteFile(filepath.Join(target, "precious.txt"), []byte("x"), 0o644)
+	dir := t.TempDir()
+	link := filepath.Join(dir, "Docs")
+	os.Symlink(target, link)
+	UpdatePairs(func(ps []SyncPair) []SyncPair {
+		return append(ps, SyncPair{Path1: link, Path2: "icloud:Docs", Mode: "link"})
+	})
+	m := testModel(t, rc, Location{"", dir}, Location{"", t.TempDir()})
+	if e := m.pane().current(); !e.Link || !e.Dir {
+		t.Fatalf("the link should be listed as a linked folder: %+v", e)
+	}
+	m.deleteMarked()
+	if m.mode != modeConfirm || !strings.Contains(m.question, "link") {
+		t.Fatalf("question: %q", m.question)
+	}
+	m, _ = key(m, "y")
+	waitJobs(t, m)
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatal("the link should be gone")
+	}
+	if read(t, filepath.Join(target, "precious.txt")) != "x" {
+		t.Fatal("the folder the link points to must be untouched")
+	}
+	if FindLink(LoadPairs(), link) >= 0 {
+		t.Fatal("the link record should be gone too")
+	}
+}
+
+// Inside a folder that lives in the cloud, F8 says it deletes from the cloud.
+func TestDeleteInCloudFolderSaysCloud(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	inMount := filepath.Join(home, "fake", "Docs")
+	os.MkdirAll(inMount, 0o755)
+	os.WriteFile(filepath.Join(inMount, "a.txt"), []byte("x"), 0o644)
+	m := testModel(t, rc, Location{"", inMount}, Location{"", home})
+	m.deleteMarked()
+	if !strings.Contains(m.question, "from fake") {
+		t.Fatalf("question: %q", m.question)
+	}
+}
+
+// Copy, move and rename ask before replacing a file that is already there.
+func TestNoSilentOverwrite(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	left, right := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(left, "a.txt"), []byte("new"), 0o644)
+	os.WriteFile(filepath.Join(left, "b.txt"), []byte("bee"), 0o644)
+	os.WriteFile(filepath.Join(right, "a.txt"), []byte("old"), 0o644)
+	m := testModel(t, rc, Location{"", left}, Location{"", right})
+
+	m.copyMarked() // cursor on a.txt
+	if m.mode != modeConfirm || !strings.Contains(m.question, "replaced") {
+		t.Fatalf("copy over an existing file must ask: mode %v %q", m.mode, m.question)
+	}
+	m, _ = key(m, "n")
+	if len(m.jobs) != 0 || read(t, filepath.Join(right, "a.txt")) != "old" {
+		t.Fatal("n must leave the file alone")
+	}
+	m.copyMarked()
+	m, _ = key(m, "y")
+	waitJobs(t, m)
+	if read(t, filepath.Join(right, "a.txt")) != "new" {
+		t.Fatalf("y replaces it: jobs %d %+v mode %v flash %q", len(m.jobs), m.jobs, m.mode, m.flash)
+	}
+
+	// A confirmed replace by a move really replaces, even when rclone
+	// would call the two files the same (same size and time).
+	os.WriteFile(filepath.Join(left, "m.txt"), []byte("NEW"), 0o644)
+	os.WriteFile(filepath.Join(right, "m.txt"), []byte("OLD"), 0o644)
+	now := time.Now()
+	os.Chtimes(filepath.Join(left, "m.txt"), now, now)
+	os.Chtimes(filepath.Join(right, "m.txt"), now, now)
+	m = testModel(t, rc, Location{"", left}, Location{"", right})
+	m.pane().selectName("m.txt")
+	m.moveMarked()
+	m, _ = key(m, "y")
+	waitJobs(t, m)
+	if read(t, filepath.Join(right, "m.txt")) != "NEW" {
+		t.Fatal("a confirmed move must replace the old file, not just delete the new one")
+	}
+	m.jobs = nil
+
+	// Rename a.txt to b.txt, which exists.
+	m.pane().selectName("a.txt")
+	m.rename()
+	m.onInput(&m, "b.txt")
+	if m.mode != modeConfirm || !strings.Contains(m.question, "already exists") {
+		t.Fatalf("rename onto an existing name must ask: %q", m.question)
+	}
+	m, _ = key(m, "esc")
+	if read(t, filepath.Join(left, "b.txt")) != "bee" {
+		t.Fatal("b.txt must survive a cancelled rename")
+	}
+
+	// No clash: copies at once.
+	m.pane().selectName("b.txt")
+	m.mode = modeNormal
+	m.jobs = nil
+	m.copyMarked()
+	if m.mode == modeConfirm || len(m.jobs) != 1 {
+		t.Fatal("a copy with no clash needs no question")
+	}
+	waitJobs(t, m)
+}
+
+func TestNoCopyIntoItself(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	left := t.TempDir()
+	os.MkdirAll(filepath.Join(left, "a", "b"), 0o755)
+	m := testModel(t, rc, Location{"", left}, Location{"", filepath.Join(left, "a", "b")})
+	m.copyMarked()
+	if len(m.jobs) != 0 || !strings.Contains(m.flash, "inside itself") {
+		t.Fatalf("copying a folder into itself must be refused: %q", m.flash)
+	}
+	if !(Location{"", "/a/b"}).Inside(Location{"", "/a"}) || (Location{"", "/ab"}).Inside(Location{"", "/a"}) ||
+		!(Location{"x", "a/b"}).Inside(Location{"x", ""}) || (Location{"y", "a"}).Inside(Location{"x", "a"}) {
+		t.Fatal("Inside")
+	}
+}
+
+// G in an empty folder, then going up, used to crash on index -1.
+func TestEmptyFolderDoesNotCrash(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	parent := t.TempDir()
+	empty := filepath.Join(parent, "empty")
+	os.MkdirAll(empty, 0o755)
+	os.WriteFile(filepath.Join(parent, "z.txt"), nil, 0o644)
+	m := testModel(t, rc, Location{"", empty}, Location{"", parent})
+	m, _ = key(m, "G")
+	_ = m.View()
+	if m.pane().cursor != 0 || m.pane().top != 0 {
+		t.Fatalf("cursor %d top %d", m.pane().cursor, m.pane().top)
+	}
+	m.goUp(m.active)
+	es, _ := List(rc, m.pane().loc)
+	m.pane().setEntries(es)
+	_ = m.View()
+}
+
+// Quitting with jobs running asks first.
+func TestQuitAsksWhileRunning(t *testing.T) {
+	rc, _ := fakeCloud(t)
+	m := testModel(t, rc, Location{"", t.TempDir()}, Location{"", t.TempDir()})
+	m.jobs = []*job{{verb: "copy"}}
+	m, cmd := key(m, "q")
+	if cmd != nil || m.mode != modeConfirm || !strings.Contains(m.question, "still running") {
+		t.Fatalf("q with a running job must ask: %q", m.question)
+	}
+	m, _ = key(m, "n")
+	m.jobs = nil
+	if _, cmd := key(m, "q"); cmd == nil {
+		t.Fatal("q with nothing running quits")
+	}
+}
+
+// Free space (u) never drops changes that are not uploaded yet.
+func TestDirtyCacheIsNeverFreed(t *testing.T) {
+	meta := t.TempDir()
+	os.MkdirAll(filepath.Join(meta, "sub"), 0o755)
+	os.WriteFile(filepath.Join(meta, "clean.txt"), []byte(`{"Dirty":false}`), 0o600)
+	if f := dirtyIn(meta); f != "" {
+		t.Fatalf("clean: %q", f)
+	}
+	os.WriteFile(filepath.Join(meta, "sub", "edited.txt"), []byte(`{"ModTime":"2026-01-01T00:00:00Z","Dirty":true}`), 0o600)
+	if f := dirtyIn(meta); f != "edited.txt" {
+		t.Fatalf("dirty file not found: %q", f)
+	}
+	if f := dirtyIn(filepath.Join(meta, "sub", "edited.txt")); f != "edited.txt" {
+		t.Fatal("a single file item")
+	}
+	if f := dirtyIn(filepath.Join(meta, "missing")); f != "" {
+		t.Fatal("nothing cached is not dirty")
+	}
+}
+
+// Keeping a folder in the cloud refuses links inside it (rclone would skip
+// them and they would be deleted), and the swap checks the files again.
+func TestKeepInCloudGuards(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "sub", "a.txt"), []byte("aa"), 0o644)
+	if bad := keepProblems(dir); len(bad) != 0 {
+		t.Fatalf("clean folder: %v", bad)
+	}
+	os.Symlink("/etc", filepath.Join(dir, "sub", "etc"))
+	if bad := keepProblems(dir); len(bad) != 1 || !strings.Contains(bad[0], "link") {
+		t.Fatalf("link inside: %v", bad)
+	}
+	os.Remove(filepath.Join(dir, "sub", "etc"))
+
+	mount := t.TempDir()
+	if err := sameFiles(dir, mount); err == nil {
+		t.Fatal("a file missing in the cloud must be noticed")
+	}
+	os.MkdirAll(filepath.Join(mount, "sub"), 0o755)
+	os.WriteFile(filepath.Join(mount, "sub", "a.txt"), []byte("a"), 0o644)
+	if err := sameFiles(dir, mount); err == nil {
+		t.Fatal("a size mismatch must be noticed")
+	}
+	os.WriteFile(filepath.Join(mount, "sub", "a.txt"), []byte("aa"), 0o644)
+	if err := sameFiles(dir, mount); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A pair stopped while a sync runs stays stopped; links are not two-way pairs.
+func TestPairsAreNotResurrected(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, b := Location{"", "/x"}, Location{"fake", "y"}
+	if on, _, _ := ToggleSync(a, b); !on {
+		t.Fatal("on")
+	}
+	if on, _, _ := ToggleSync(a, b); on {
+		t.Fatal("off")
+	}
+	MarkSynced(a.Spec(), b.Spec(), nil) // a run that started before the stop
+	if len(LoadPairs()) != 0 {
+		t.Fatal("a stopped pair came back")
+	}
+	UpdatePairs(func(ps []SyncPair) []SyncPair {
+		return append(ps, SyncPair{Path1: "/x", Path2: "fake:y", Mode: "link"})
+	})
+	if FindPair(LoadPairs(), a, b) >= 0 || FindPair(LoadPairs(), a, Location{}) >= 0 {
+		t.Fatal("a folder kept in the cloud is not a two-way pair")
+	}
+	if FindLink(LoadPairs(), "/x") != 0 {
+		t.Fatal("FindLink")
+	}
+	if parseSpec("fake:y") != b || parseSpec("/x") != a {
+		t.Fatal("parseSpec")
+	}
+}
+
+// Without a runtime directory the socket goes into a fresh private folder,
+// never a guessable name in /tmp.
+func TestSocketIsPrivate(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	os.WriteFile(conf, nil, 0o600)
+	t.Setenv("RCLONE_CONFIG", conf)
+	for _, rt := range []string{"", "open"} {
+		if rt == "open" {
+			rt = t.TempDir()
+			os.Chmod(rt, 0o777)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", rt)
+		rc, err := StartRC()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(rc.sock)
+		st, _ := os.Stat(dir)
+		if dir == rt || st.Mode().Perm() != 0o700 {
+			t.Fatalf("socket dir %s %v", dir, st.Mode())
+		}
+		rc.Close()
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatal("the private folder is removed on close")
+		}
+	}
+}
+
+// Editing a cloud file that is not mounted: the changed copy is uploaded.
+func TestEditedCloudFileIsUploaded(t *testing.T) {
+	rc, cloud := fakeCloud(t)
+	os.WriteFile(filepath.Join(cloud, "notes.txt"), []byte("one\n"), 0o644)
+	t.Setenv("VISUAL", "true")
+	m := testModel(t, rc, Location{"fake", ""}, Location{"", t.TempDir()})
+	m.openWith(editor())
+	if len(m.jobs) != 1 {
+		t.Fatal("the file is downloaded first")
+	}
+	waitJobs(t, m)
+	msg := m.jobs[0].then(&m, true, JobStatus{})()
+	ex, ok := msg.(execMsg)
+	if !ok || ex.upload == nil || *ex.upload != (Location{"fake", "notes.txt"}) {
+		t.Fatalf("the editor must know where the file goes back: %#v", msg)
+	}
+	if !strings.HasPrefix(ex.path, os.Getenv("XDG_CACHE_HOME")) {
+		t.Fatalf("downloads go to the disk cache, not /tmp: %s", ex.path)
+	}
+	// What the editor does:
+	os.WriteFile(ex.path, []byte("one\ntwo\n"), 0o600)
+	m.jobs = nil
+	next, _ := m.Update(editedMsg{ex.path, *ex.upload})
+	m = next.(model)
+	waitJobs(t, m)
+	if read(t, filepath.Join(cloud, "notes.txt")) != "one\ntwo\n" {
+		t.Fatal("the edit did not reach the cloud")
+	}
+	if !haveTempCopy(Location{"fake", "notes.txt"}, 8, statTime(t, filepath.Join(cloud, "notes.txt"))) {
+		t.Fatal("after the upload the copy is current")
+	}
+	if haveTempCopy(Location{"fake", "notes.txt"}, 8, time.Now().Add(-time.Hour)) {
+		t.Fatal("a copy older or newer than the cloud file is not reused")
+	}
+}
+
+func statTime(t *testing.T, p string) time.Time {
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.ModTime()
+}
+
+// Moving a link moves the link itself, and its record follows.
+func TestMoveLink(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	target, a, b := t.TempDir(), t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(target, "f"), []byte("x"), 0o644)
+	from, to := filepath.Join(a, "Docs"), filepath.Join(b, "Docs")
+	os.Symlink(target, from)
+	UpdatePairs(func(ps []SyncPair) []SyncPair { return append(ps, SyncPair{Path1: from, Path2: "c:Docs", Mode: "link"}) })
+	if err := moveLink(from, to); err != nil {
+		t.Fatal(err)
+	}
+	if !isLink(to) || read(t, filepath.Join(to, "f")) != "x" || FindLink(LoadPairs(), to) != 0 {
+		t.Fatal("link moved with its record")
+	}
+	if err := moveLink(to, to); err == nil {
+		t.Fatal("never onto an existing name")
+	}
+}
+
+func TestUnitQuotingAndLoginErrors(t *testing.T) {
+	if got := unitArg(`/home/me/My "Drive" 100%`); got != `"/home/me/My \"Drive\" 100%%"` {
+		t.Fatalf("unitArg: %s", got)
+	}
+	if friendlyFor("sftp", "invalid user or password") != "invalid user or password" {
+		t.Fatal("only iCloud errors blame Apple")
+	}
+	if friendlyFor("iclouddrive", "invalid password") != appleRejected {
+		t.Fatal("iCloud")
 	}
 }
