@@ -145,7 +145,7 @@ func status() {
 		if p.LastErr != "" {
 			state += ", error: " + p.LastErr
 		}
-		fmt.Printf("  %s ⇄ %s  (%s)\n", p.Local, p.Remote, state)
+		fmt.Printf("  %s ⇄ %s  (%s)\n", p.Path1, p.Path2, state)
 	}
 }
 

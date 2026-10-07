@@ -154,6 +154,19 @@ func (r *RC) Job(id int64) (JobStatus, Stats, error) {
 // Stop cancels a running job.
 func (r *RC) Stop(id int64) error { return r.Call("job/stop", map[string]any{"jobid": id}, nil) }
 
+// Types maps each linked cloud to its rclone type ("iclouddrive", "s3", ...).
+func (r *RC) Types() map[string]string {
+	var dump map[string]map[string]any
+	r.Call("config/dump", nil, &dump)
+	out := map[string]string{}
+	for name, c := range dump {
+		if t, ok := c["type"].(string); ok {
+			out[name] = t
+		}
+	}
+	return out
+}
+
 func (r *RC) Remotes() []string {
 	var out struct {
 		Remotes []string `json:"remotes"`

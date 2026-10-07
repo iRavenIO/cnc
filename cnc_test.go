@@ -167,3 +167,50 @@ func TestFindProvider(t *testing.T) {
 		t.Fatal("no argument should ask")
 	}
 }
+
+func TestSyncJobBetweenTwoClouds(t *testing.T) {
+	cloudA := t.TempDir()
+	cloudB := t.TempDir()
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	os.WriteFile(conf, []byte("[one]\ntype = alias\nremote = "+cloudA+"\n[two]\ntype = alias\nremote = "+cloudB+"\n"), 0o600)
+	t.Setenv("RCLONE_CONFIG", conf)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	rc, err := StartRC()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if ty := rc.Types(); ty["one"] != "alias" || ty["two"] != "alias" {
+		t.Fatalf("types: %v", ty)
+	}
+	os.WriteFile(filepath.Join(cloudA, "a.txt"), []byte("A"), 0o644)
+	os.WriteFile(filepath.Join(cloudB, "b.txt"), []byte("B"), 0o644)
+	a, b := Location{"one", ""}, Location{"two", ""}
+	if on, err := ToggleSync(a, b); !on || err != nil {
+		t.Fatal("toggle")
+	}
+	p := LoadPairs()[0]
+	id, err := StartSync(rc, p)
+	wait(t, rc, id, err)
+	MarkSynced(p.Path1, p.Path2, nil)
+	if _, err := os.Stat(filepath.Join(cloudB, "a.txt")); err != nil {
+		t.Fatal("cloud one -> two")
+	}
+	if _, err := os.Stat(filepath.Join(cloudA, "b.txt")); err != nil {
+		t.Fatal("cloud two -> one")
+	}
+	if !LoadPairs()[0].Ready {
+		t.Fatal("pair should be ready after the first run")
+	}
+	// Second run, no resync, picks up a new file.
+	os.WriteFile(filepath.Join(cloudB, "c.txt"), []byte("C"), 0o644)
+	id, err = StartSync(rc, LoadPairs()[0])
+	wait(t, rc, id, err)
+	if _, err := os.Stat(filepath.Join(cloudA, "c.txt")); err != nil {
+		t.Fatal("second run")
+	}
+	if FindPair(LoadPairs(), b, a) != 0 || FindPair(LoadPairs(), a, Location{}) != 0 {
+		t.Fatal("pair lookup in either order")
+	}
+}

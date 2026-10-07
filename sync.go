@@ -14,11 +14,17 @@ import (
 // timer installed by `cnc setup` runs `cnc sync` every five minutes.
 
 type SyncPair struct {
-	Local   string    `json:"local"`
-	Remote  string    `json:"remote"` // "icloud:Documents/Work"
-	Ready   bool      `json:"ready"`  // the first full comparison (resync) is done
+	// Each side is a local path or "remote:path": any two places, so a
+	// folder can be kept the same between this computer and iCloud, two
+	// iCloud accounts, S3 and Google Drive, ...
+	Path1   string    `json:"path1"`
+	Path2   string    `json:"path2"`
+	Ready   bool      `json:"ready"` // the first full comparison (resync) is done
 	LastRun time.Time `json:"lastRun"`
 	LastErr string    `json:"lastError,omitempty"`
+
+	OldLocal  string `json:"local,omitempty"` // written by the first version
+	OldRemote string `json:"remote,omitempty"`
 }
 
 func configDir() string {
@@ -36,6 +42,12 @@ func LoadPairs() []SyncPair {
 	if data, err := os.ReadFile(syncFile()); err == nil {
 		json.Unmarshal(data, &ps)
 	}
+	for i := range ps {
+		if ps[i].Path1 == "" && ps[i].OldLocal != "" {
+			ps[i].Path1, ps[i].Path2 = ps[i].OldLocal, ps[i].OldRemote
+			ps[i].OldLocal, ps[i].OldRemote = "", ""
+		}
+	}
 	return ps
 }
 
@@ -49,29 +61,71 @@ func SavePairs(ps []SyncPair) error {
 	return os.Rename(tmp, syncFile())
 }
 
-func remoteSpec(l Location) string { return l.Remote + ":" + l.remote() }
+// Spec is how rclone names a location: a path, or "remote:path".
+func (l Location) Spec() string {
+	if l.Local() {
+		return l.Path
+	}
+	return l.Remote + ":" + l.remote()
+}
 
-// FindPair returns the index of the pair for a local folder or cloud
-// folder, -1 when there is none.
-func FindPair(ps []SyncPair, l Location) int {
+// FindPair returns the index of the pair joining a and b (in either
+// order), or -1. With b empty it finds any pair that a is part of.
+func FindPair(ps []SyncPair, a, b Location) int {
 	for i, p := range ps {
-		if (l.Local() && p.Local == l.Path) || (!l.Local() && p.Remote == remoteSpec(l)) {
+		if b == (Location{}) {
+			if p.Path1 == a.Spec() || p.Path2 == a.Spec() {
+				return i
+			}
+			continue
+		}
+		if (p.Path1 == a.Spec() && p.Path2 == b.Spec()) || (p.Path1 == b.Spec() && p.Path2 == a.Spec()) {
 			return i
 		}
 	}
 	return -1
 }
 
-// ToggleSync starts or stops syncing local with cloud and reports which.
-func ToggleSync(local, cloud Location) (bool, error) {
+// ToggleSync starts or stops keeping a and b the same; it reports which.
+func ToggleSync(a, b Location) (bool, error) {
 	ps := LoadPairs()
-	if i := FindPair(ps, local); i >= 0 {
+	if i := FindPair(ps, a, b); i >= 0 {
 		ps = append(ps[:i], ps[i+1:]...)
 		return false, SavePairs(ps)
 	}
-	ps = append(ps, SyncPair{Local: local.Path, Remote: remoteSpec(cloud)})
+	ps = append(ps, SyncPair{Path1: a.Spec(), Path2: b.Spec()})
 	return true, SavePairs(ps)
 }
+
+// MarkSynced records the result of a sync run done elsewhere (in cnc's
+// window, through rclone's daemon).
+func MarkSynced(path1, path2 string, err error) {
+	ps := LoadPairs()
+	for i := range ps {
+		if ps[i].Path1 == path1 && ps[i].Path2 == path2 {
+			ps[i].LastRun = time.Now()
+			if err != nil {
+				ps[i].LastErr = err.Error()
+			} else {
+				ps[i].Ready, ps[i].LastErr = true, ""
+			}
+		}
+	}
+	SavePairs(ps)
+}
+
+// bisyncParams are the settings every sync run uses.
+func bisyncParams(p SyncPair) map[string]any {
+	return map[string]any{
+		"path1": p.Path1, "path2": p.Path2, "resync": !p.Ready,
+		"createEmptySrcDirs": true, "resilient": true, "recover": true, "maxLock": "2m",
+		"conflictResolve": "newer", "conflictLoser": "num",
+	}
+}
+
+// StartSync runs one pair as a job of rclone's daemon, so cnc can show
+// its progress and cancel it.
+func StartSync(rc *RC, p SyncPair) (int64, error) { return rc.Async("sync/bisync", bisyncParams(p)) }
 
 // RunSync syncs every pair once. The first run of a pair does a full
 // comparison (--resync) that copies everything missing to both sides.
@@ -80,12 +134,12 @@ func RunSync(log func(string)) error {
 	var firstErr error
 	for i := range ps {
 		p := &ps[i]
-		args := []string{"bisync", p.Local, p.Remote, "--create-empty-src-dirs", "--resilient", "--recover",
+		args := []string{"bisync", p.Path1, p.Path2, "--create-empty-src-dirs", "--resilient", "--recover",
 			"--max-lock", "2m", "--conflict-resolve", "newer", "--conflict-loser", "num"}
 		if !p.Ready {
 			args = append(args, "--resync")
 		}
-		log(fmt.Sprintf("syncing %s ⇄ %s", p.Local, p.Remote))
+		log(fmt.Sprintf("syncing %s ⇄ %s", p.Path1, p.Path2))
 		out, err := exec.Command("rclone", args...).CombinedOutput()
 		p.LastRun = time.Now()
 		if err != nil {

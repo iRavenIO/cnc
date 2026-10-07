@@ -37,6 +37,7 @@ type job struct {
 	cancelled bool
 	err       string
 	at        time.Time
+	pair      *SyncPair // for sync jobs: recorded when it finishes
 }
 
 type model struct {
@@ -60,6 +61,7 @@ type model struct {
 	driveSel  int
 	help      bool
 	progress  bool // the progress window is open (Esc/c cancels, b hides it)
+	types     map[string]string
 }
 
 type (
@@ -109,7 +111,7 @@ func (m *model) load(i int) tea.Cmd {
 	p.loading, p.err = true, ""
 	loc, rc := p.loc, m.rc
 	pairs := LoadPairs()
-	p.synced = FindPair(pairs, loc) >= 0
+	p.synced = FindPair(pairs, loc, Location{}) >= 0
 	return func() tea.Msg {
 		es, err := List(rc, loc)
 		return listedMsg{i, loc, es, err}
@@ -151,6 +153,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			j.stats = stats
 			if err != nil || st.Finished {
 				j.done, j.at = true, time.Now()
+				if j.pair != nil && !j.cancelled {
+					var e error
+					if err != nil {
+						e = err
+					} else if !st.Success {
+						e = fmt.Errorf("%s", st.Error)
+					}
+					MarkSynced(j.pair.Path1, j.pair.Path2, e)
+				}
 				switch {
 				case j.cancelled:
 				case err != nil:
@@ -345,6 +356,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.active = 1
 		}
 		m.drives = append(append([]string{"local"}, m.rc.Remotes()...), "+")
+		m.types = m.rc.Types()
 		m.driveSel = 0
 		m.mode = modeDrives
 	case "f3", "v":
@@ -551,37 +563,51 @@ func (m *model) mkdir(name string) tea.Cmd {
 	return func() tea.Msg { return doneMsg{Mkdir(rc, l)} }
 }
 
-// toggleSync pairs the local pane with the cloud pane for two-way sync.
+// toggleSync keeps the folders of the two panes the same, both ways:
+// any two places (this computer, iCloud, another iCloud, S3, Google ...).
 func (m *model) toggleSync() tea.Cmd {
 	a, b := m.panes[0].loc, m.panes[1].loc
-	if a.Local() == b.Local() {
-		m.say("sync needs a folder on this computer in one pane and a cloud folder in the other")
+	if a == b {
+		m.say("both panes show the same folder")
 		return nil
 	}
-	local, cloud := a, b
-	if !a.Local() {
-		local, cloud = b, a
-	}
-	if i := FindPair(LoadPairs(), local); i < 0 {
-		m.question = fmt.Sprintf("Keep %s and %s the same, both ways, every 5 minutes?", local, cloud)
+	if FindPair(LoadPairs(), a, b) < 0 {
+		m.question = fmt.Sprintf("Keep %s and %s the same, both ways, every 5 minutes?", a, b)
 	} else {
-		m.question = fmt.Sprintf("Stop syncing %s? Files stay where they are.", local)
+		m.question = fmt.Sprintf("Stop keeping %s and %s the same? Files stay where they are.", a, b)
 	}
 	m.mode = modeConfirm
 	m.onConfirm = func() tea.Cmd {
-		on, err := ToggleSync(local, cloud)
+		on, err := ToggleSync(a, b)
 		if err != nil {
 			m.say("error: " + err.Error())
 			return nil
 		}
-		if on {
-			m.say("syncing " + local.String() + " ⇄ " + cloud.String() + " · first run now, then every 5 minutes")
-			return tea.Batch(m.reloadAll(), runSyncCmd())
+		if !on {
+			m.say("stopped syncing " + a.String() + " ⇄ " + b.String())
+			return m.reloadAll()
 		}
-		m.say("stopped syncing " + local.String())
+		m.syncNow(LoadPairs()[FindPair(LoadPairs(), a, b)])
 		return m.reloadAll()
 	}
 	return nil
+}
+
+// syncNow runs a pair in the daemon, with the progress window.
+func (m *model) syncNow(p SyncPair) {
+	id, err := StartSync(m.rc, p)
+	m.startJob("sync "+short(p.Path1)+" ⇄ "+short(p.Path2), id, err)
+	if err == nil {
+		pc := p
+		m.jobs[len(m.jobs)-1].pair = &pc
+	}
+}
+
+func short(spec string) string {
+	if home := os.Getenv("HOME"); home != "" && strings.HasPrefix(spec, home) {
+		return "~" + strings.TrimPrefix(spec, home)
+	}
+	return spec
 }
 
 func runSyncCmd() tea.Cmd {
@@ -702,8 +728,13 @@ func (m *model) command(line string) tea.Cmd {
 			return m.mkdir(arg)
 		}
 	case "sync":
-		m.say("syncing all marked folders…")
-		return runSyncCmd()
+		ps := LoadPairs()
+		if len(ps) == 0 {
+			m.say("nothing to sync yet: open two folders and press F9")
+		}
+		for _, p := range ps {
+			m.syncNow(p)
+		}
 	case "drive", "d":
 		if arg != "" {
 			return m.openDrive(arg)
@@ -843,15 +874,15 @@ func (m model) drivesView() string {
 		switch d {
 		case "local":
 			label = "\U000F02CA  this computer"
-		case "icloud":
-			label = "\U000F015F  iCloud Drive"
 		case "+":
 			label = "+  link a cloud…"
+		default:
+			label = serviceIcon(m.types[d]) + "  " + serviceName(m.types[d]) + s.dim.Render(" · "+d)
 		}
 		if i == m.driveSel {
-			lines = append(lines, s.sel.Render(" "+padRight(label, 26)+" "))
+			lines = append(lines, s.sel.Render(" "+padRight(ansi.Strip(label), 34)+" "))
 		} else {
-			lines = append(lines, " "+padRight(s.fg.Render(label), 26)+" ")
+			lines = append(lines, " "+padRight(s.fg.Render(label), 34)+" ")
 		}
 	}
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(m.th.Accent)).
@@ -920,7 +951,7 @@ func (m model) progressTitle() string {
 	title := "the transfer"
 	if len(verbs) == 1 {
 		for v := range verbs {
-			title = map[string]string{"copy": "copying", "move": "moving", "delete": "deleting", "rename": "renaming"}[v]
+			title = map[string]string{"copy": "copying", "move": "moving", "delete": "deleting", "rename": "renaming", "sync": "syncing"}[v]
 		}
 	}
 	if n > 1 {
@@ -1028,4 +1059,42 @@ func leftTime(sec float64) string {
 	default:
 		return fmt.Sprintf("%dh %02dm left", int(d.Hours()), int(d.Minutes())%60)
 	}
+}
+
+func serviceName(typ string) string {
+	switch typ {
+	case "iclouddrive":
+		return "iCloud Drive"
+	case "s3":
+		return "S3"
+	case "drive":
+		return "Google Drive"
+	case "dropbox":
+		return "Dropbox"
+	case "onedrive":
+		return "OneDrive"
+	case "sftp":
+		return "SFTP"
+	case "":
+		return "cloud"
+	}
+	return typ
+}
+
+func serviceIcon(typ string) string {
+	switch typ {
+	case "iclouddrive":
+		return "\U000F015F" // cloud
+	case "s3":
+		return "\U000F01BC" // database
+	case "drive":
+		return "\U000F02B6" // google drive
+	case "dropbox":
+		return "\U000F01E5"
+	case "onedrive":
+		return "\U000F03CA"
+	case "sftp":
+		return "\U000F048B" // server
+	}
+	return "\U000F02CA"
 }
