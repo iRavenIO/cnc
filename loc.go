@@ -206,6 +206,9 @@ func Mkdir(rc *RC, l Location) error {
 }
 
 func humanSize(n int64) string {
+	if n < 0 {
+		n = 0
+	}
 	const unit = 1024
 	if n < unit {
 		return fmt.Sprintf("%d B", n)
@@ -215,7 +218,7 @@ func humanSize(n int64) string {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f %c", float64(n)/float64(div), "KMGTPE"[exp])
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func trimSlashes(s string) string { return strings.Trim(s, "/") }

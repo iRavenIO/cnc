@@ -29,12 +29,14 @@ const (
 )
 
 type job struct {
-	id    int64
-	desc  string
-	stats Stats
-	done  bool
-	err   string
-	at    time.Time
+	id        int64
+	verb      string // "copy", "move", "delete", "rename"
+	desc      string
+	stats     Stats
+	done      bool
+	cancelled bool
+	err       string
+	at        time.Time
 }
 
 type model struct {
@@ -57,6 +59,7 @@ type model struct {
 	drives    []string
 	driveSel  int
 	help      bool
+	progress  bool // the progress window is open (Esc/c cancels, b hides it)
 }
 
 type (
@@ -148,9 +151,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			j.stats = stats
 			if err != nil || st.Finished {
 				j.done, j.at = true, time.Now()
-				if err != nil {
+				switch {
+				case j.cancelled:
+				case err != nil:
 					j.err = err.Error()
-				} else if !st.Success {
+				case !st.Success:
 					j.err = st.Error
 				}
 				changed = true
@@ -164,6 +169,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.jobs = keep
+		if m.running() == 0 {
+			m.progress = false
+		}
 		if m.flash != "" && time.Since(m.flashAt) > 6*time.Second {
 			m.flash = ""
 		}
@@ -204,6 +212,28 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.help {
 		m.help = false
+		return m, nil
+	}
+	if m.progress && m.mode == modeNormal {
+		switch key {
+		case "esc", "c", "f10":
+			m.question = "Cancel " + m.progressTitle() + "? Files already done stay done."
+			m.mode = modeConfirm
+			m.onConfirm = func() tea.Cmd {
+				for _, j := range m.jobs {
+					if !j.done {
+						j.cancelled = true
+						m.rc.Stop(j.id)
+					}
+				}
+				m.progress = false
+				m.say("cancelled")
+				return nil
+			}
+		case "b", "enter", " ":
+			m.progress = false
+			m.say("still working in the background · P shows the progress again")
+		}
 		return m, nil
 	}
 	switch m.mode {
@@ -304,6 +334,10 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.load(1 - m.active)
 	case "ctrl+r":
 		return m, m.reloadAll()
+	case "P":
+		if m.running() > 0 {
+			m.progress = true
+		}
 	case "D", "alt+1", "alt+2":
 		if key == "alt+1" {
 			m.active = 0
@@ -429,7 +463,9 @@ func (m *model) startJob(desc string, id int64, err error) {
 		m.say("error: " + err.Error())
 		return
 	}
-	m.jobs = append(m.jobs, &job{id: id, desc: desc})
+	verb, _, _ := strings.Cut(desc, " ")
+	m.jobs = append(m.jobs, &job{id: id, verb: verb, desc: desc})
+	m.progress = true // like Norton Commander: show what is happening
 }
 
 func (m *model) copyMarked() tea.Cmd {
@@ -699,6 +735,9 @@ func (m model) View() string {
 	if m.mode == modeDrives {
 		body = overlayCenter(body, m.drivesView(), m.w, ph)
 	}
+	if m.progress && m.running() > 0 {
+		body = overlayCenter(body, m.progressView(), m.w, ph)
+	}
 	return lipgloss.JoinVertical(lipgloss.Left, body, m.infoLine(), m.statusLine(), m.keyBar())
 }
 
@@ -728,6 +767,11 @@ func (m model) infoLine() string {
 		}
 	}
 	if len(m.jobs) > 0 {
+		for _, j := range m.jobs {
+			if j.cancelled {
+				return padRight(s.yellow.Render(" ⨯ cancelled"), m.w)
+			}
+		}
 		return padRight(s.green.Render(" ✓ done"), m.w)
 	}
 	e := m.pane().current()
@@ -823,7 +867,7 @@ func (m model) helpView() string {
 		h("j k  ↓ ↑", "down / up"), h("h ← Backspace", "parent folder"), h("l → Enter", "open folder or file"),
 		h("gg G", "first / last"), h("Ctrl+d / u", "half a page"), h("Tab", "other pane"),
 		h("/", "filter as you type"), h("D Alt+1 Alt+2", "disk or cloud"), h("=", "same folder both sides"),
-		h("Ctrl+r", "refresh"),
+		h("Ctrl+r", "refresh"), h("P", "progress window"),
 		"",
 		title("Commands"),
 		h(":cd path", "~/…, /…, icloud:Docs"), h(":mkdir name", "new folder"), h(":sync", "sync now"),
@@ -860,4 +904,128 @@ func overlayCenter(base, box string, w, h int) string {
 		bl[y+i] = ansi.Truncate(line, x, "") + l + ansi.TruncateLeft(line, x+bw, "")
 	}
 	return strings.Join(bl, "\n")
+}
+
+// ---------- the progress window ----------
+
+func (m model) progressTitle() string {
+	verbs := map[string]bool{}
+	n := 0
+	for _, j := range m.jobs {
+		if !j.done {
+			verbs[j.verb] = true
+			n++
+		}
+	}
+	title := "the transfer"
+	if len(verbs) == 1 {
+		for v := range verbs {
+			title = map[string]string{"copy": "copying", "move": "moving", "delete": "deleting", "rename": "renaming"}[v]
+		}
+	}
+	if n > 1 {
+		title += fmt.Sprintf(" (%d jobs)", n)
+	}
+	return title
+}
+
+// totals adds up every running job.
+func (m model) totals() (st Stats, items []Running, eta float64) {
+	for _, j := range m.jobs {
+		if j.done {
+			continue
+		}
+		st.Bytes += j.stats.Bytes
+		st.TotalBytes += j.stats.TotalBytes
+		st.Speed += j.stats.Speed
+		st.Transfers += j.stats.Transfers
+		st.Total += j.stats.Total
+		st.Deletes += j.stats.Deletes
+		items = append(items, j.stats.Transferring...)
+		if j.stats.ETA != nil && *j.stats.ETA > eta {
+			eta = *j.stats.ETA
+		}
+	}
+	return
+}
+
+func (m model) bar(frac float64, w int) string {
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	n := int(frac * float64(w))
+	return m.s.accent.Render(strings.Repeat("█", n)) + m.s.muted.Render(strings.Repeat("░", w-n))
+}
+
+func (m model) progressView() string {
+	s := m.s
+	w := min(70, m.w-8)
+	st, items, eta := m.totals()
+	title := m.progressTitle()
+	var lines []string
+	lines = append(lines, s.bold.Render(strings.ToUpper(title[:1])+title[1:]))
+	for _, j := range m.jobs {
+		if !j.done {
+			lines = append(lines, s.dim.Render(ansi.Truncate(j.desc, w, "…")))
+			break
+		}
+	}
+	lines = append(lines, "")
+	for i, it := range items {
+		if i == 3 {
+			lines = append(lines, s.dim.Render(fmt.Sprintf("… and %d more files at once", len(items)-3)))
+			break
+		}
+		lines = append(lines, s.fg.Render(ansi.Truncate(filepath.Base(it.Name), w, "…")))
+		lines = append(lines, m.bar(float64(it.Percentage)/100, w-6)+s.dim.Render(fmt.Sprintf(" %3d%%", it.Percentage)))
+	}
+	if len(items) == 0 {
+		lines = append(lines, s.dim.Render("preparing…"))
+	}
+	lines = append(lines, "")
+	frac := 0.0
+	if st.TotalBytes > 0 {
+		frac = float64(st.Bytes) / float64(st.TotalBytes)
+	}
+	lines = append(lines, s.fg.Render("Total"), m.bar(frac, w-6)+s.dim.Render(fmt.Sprintf(" %3d%%", int(frac*100))))
+	detail := fmt.Sprintf("%s of %s", humanSize(st.Bytes), humanSize(st.TotalBytes))
+	if st.Total > 0 {
+		detail = fmt.Sprintf("%d of %d files · ", st.Transfers, st.Total) + detail
+	}
+	if st.Speed > 0 {
+		detail += " · " + humanSize(int64(st.Speed)) + "/s"
+	}
+	if eta > 0 {
+		detail += " · " + leftTime(eta)
+	}
+	if st.Deletes > 0 {
+		detail += fmt.Sprintf(" · %d deleted", st.Deletes)
+	}
+	lines = append(lines, s.dim.Render(detail), "")
+	btn := func(label string, on bool) string {
+		st := lipgloss.NewStyle().Padding(0, 1).Foreground(lipgloss.Color(m.th.Fg)).Background(lipgloss.Color(m.th.Sel))
+		if on {
+			st = st.Foreground(lipgloss.Color(m.th.Bg)).Background(lipgloss.Color(m.th.Red))
+		}
+		return st.Render(label)
+	}
+	lines = append(lines, lipgloss.PlaceHorizontal(w, lipgloss.Center,
+		btn("b  Background", false)+"   "+btn("Esc  Cancel", true)))
+	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(m.th.Accent)).
+		Padding(1, 2).Width(w + 4).Render(strings.Join(lines, "\n"))
+}
+
+func leftTime(sec float64) string {
+	d := time.Duration(sec) * time.Second
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds left", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%d min left", int(d.Minutes()+0.5))
+	default:
+		return fmt.Sprintf("%dh %02dm left", int(d.Hours()), int(d.Minutes())%60)
+	}
 }

@@ -121,12 +121,24 @@ type JobStatus struct {
 }
 
 type Stats struct {
+	Bytes        int64     `json:"bytes"`
+	TotalBytes   int64     `json:"totalBytes"`
+	Speed        float64   `json:"speed"`
+	ETA          *float64  `json:"eta"`
+	Transfers    int64     `json:"transfers"`
+	Total        int64     `json:"totalTransfers"`
+	Deletes      int64     `json:"deletes"`
+	Errors       int64     `json:"errors"`
+	Transferring []Running `json:"transferring"`
+}
+
+// Running is one file being transferred right now.
+type Running struct {
+	Name       string  `json:"name"`
+	Size       int64   `json:"size"`
 	Bytes      int64   `json:"bytes"`
-	TotalBytes int64   `json:"totalBytes"`
+	Percentage int     `json:"percentage"`
 	Speed      float64 `json:"speed"`
-	Transfers  int64   `json:"transfers"`
-	Total      int64   `json:"totalTransfers"`
-	Errors     int64   `json:"errors"`
 }
 
 func (r *RC) Job(id int64) (JobStatus, Stats, error) {
@@ -138,6 +150,9 @@ func (r *RC) Job(id int64) (JobStatus, Stats, error) {
 	r.Call("core/stats", map[string]any{"group": fmt.Sprintf("job/%d", id)}, &stats)
 	return st, stats, nil
 }
+
+// Stop cancels a running job.
+func (r *RC) Stop(id int64) error { return r.Call("job/stop", map[string]any{"jobid": id}, nil) }
 
 func (r *RC) Remotes() []string {
 	var out struct {
