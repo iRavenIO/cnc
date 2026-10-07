@@ -1,9 +1,9 @@
 package main
 
 import (
+	"encoding/xml"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -30,6 +30,9 @@ func LoginAge(name string) (time.Duration, bool) {
 }
 
 // ---------- cnc setup: the drive and the sync timer, as user services ----------
+//
+// Linux runs them under systemd (setup_linux.go), macOS under launchd
+// (setup_darwin.go). Both just run cnc itself: `cnc mount` and `cnc sync`.
 
 const mountUnit = `[Unit]
 Description=cnc: %[1]s mounted at %[2]s (files download when opened)
@@ -37,9 +40,8 @@ After=network-online.target
 
 [Service]
 Type=notify
-ExecStartPre=%[5]s -p %[4]s
-ExecStart=%[6]s mount %[3]s %[4]s --vfs-cache-mode full --vfs-cache-max-age 720h --vfs-cache-max-size 20G --dir-cache-time 5m --poll-interval 1m
-ExecStop=%[7]s -u %[4]s
+ExecStartPre=-%[5]s -uz %[4]s
+ExecStart=%[6]s mount %[3]s
 Restart=on-failure
 RestartSec=30
 
@@ -55,6 +57,17 @@ Type=oneshot
 ExecStart=%[1]s sync
 `
 
+const syncTimer = `[Unit]
+Description=cnc: sync every five minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+
+[Install]
+WantedBy=timers.target
+`
+
 // unitArg quotes one argument for a systemd unit line: spaces, quotes,
 // backslashes and % (systemd's specifier sign) stay literal.
 func unitArg(s string) string {
@@ -67,56 +80,66 @@ func unitArg(s string) string {
 // unitText is free text in a unit (Description): only % needs care.
 func unitText(s string) string { return strings.ReplaceAll(s, "%", "%%") }
 
-// binPath finds a program for a unit file, which needs a full path.
-func binPath(name, fallback string) string {
-	if p, err := exec.LookPath(name); err == nil {
-		if abs, err := filepath.Abs(p); err == nil {
-			return abs
-		}
-	}
-	return fallback
+// mountUnitText is the systemd unit that keeps a cloud mounted.
+func mountUnitText(remote, self, unmount string) string {
+	return fmt.Sprintf(mountUnit, unitText(remote), unitText(mountDir(remote)),
+		unitArg(remote+":"), unitArg(mountDir(remote)), unitArg(unmount), unitArg(self))
 }
 
-const syncTimer = `[Unit]
-Description=cnc: sync every five minutes
+// The launchd agents (macOS). The label names the agent for launchctl.
+func mountLabel(remote string) string { return "io.cnc.mount." + remote }
 
-[Timer]
-OnBootSec=2m
-OnUnitActiveSec=5m
+const syncLabel = "io.cnc.sync"
 
-[Install]
-WantedBy=timers.target
-`
+// launchdPlist is a LaunchAgent that runs args. interval > 0 runs it every
+// that many seconds (a timer); otherwise it is started at login and, when
+// keepAlive is set, started again after it fails.
+func launchdPlist(label string, args []string, interval int, keepAlive bool, logPath string) string {
+	esc := func(s string) string {
+		var b strings.Builder
+		xml.EscapeText(&b, []byte(s))
+		return b.String()
+	}
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>` + esc(label) + `</string>
+	<key>ProgramArguments</key>
+	<array>
+`)
+	for _, a := range args {
+		b.WriteString("\t\t<string>" + esc(a) + "</string>\n")
+	}
+	b.WriteString("\t</array>\n")
+	if interval > 0 {
+		fmt.Fprintf(&b, "\t<key>StartInterval</key>\n\t<integer>%d</integer>\n", interval)
+	} else {
+		b.WriteString("\t<key>RunAtLoad</key>\n\t<true/>\n")
+	}
+	if keepAlive {
+		b.WriteString("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n")
+		b.WriteString("\t<key>ThrottleInterval</key>\n\t<integer>30</integer>\n")
+	}
+	b.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin</string>\n\t</dict>\n")
+	if logPath != "" {
+		b.WriteString("\t<key>StandardOutPath</key>\n\t<string>" + esc(logPath) + "</string>\n")
+		b.WriteString("\t<key>StandardErrorPath</key>\n\t<string>" + esc(logPath) + "</string>\n")
+	}
+	b.WriteString("</dict>\n</plist>\n")
+	return b.String()
+}
 
+// Setup mounts a cloud and starts the sync timer, as services of this user.
 func Setup(remote string) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
-	os.MkdirAll(dir, 0o755)
-	files := map[string]string{
-		"cnc-mount-" + remote + ".service": fmt.Sprintf(mountUnit, unitText(remote), unitText(mountDir(remote)),
-			unitArg(remote+":"), unitArg(mountDir(remote)), unitArg(binPath("mkdir", "/usr/bin/mkdir")),
-			unitArg(binPath("rclone", "/usr/bin/rclone")), unitArg(binPath("fusermount3", "/usr/bin/fusermount3"))),
-		"cnc-sync.service": fmt.Sprintf(syncService, unitArg(self)),
-		"cnc-sync.timer":   syncTimer,
+	if self, err = filepath.EvalSymlinks(self); err != nil {
+		return err
 	}
-	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			return err
-		}
-		fmt.Println("wrote", filepath.Join(dir, name))
-	}
-	for _, args := range [][]string{
-		{"--user", "daemon-reload"},
-		{"--user", "enable", "--now", "cnc-mount-" + remote + ".service"},
-		{"--user", "enable", "--now", "cnc-sync.timer"},
-	} {
-		if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, out)
-		}
-	}
-	fmt.Printf("%s is mounted at %s and folders marked for sync are synced every 5 minutes.\n", remote, mountDir(remote))
-	return nil
+	return installServices(self, remote)
 }

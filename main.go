@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -14,7 +16,7 @@ const usage = `cnc: two panes for your disk and your clouds, like Norton Command
   cnc login [cloud]  link a cloud: iCloud, Google Drive, S3, Dropbox, OneDrive,
                      SFTP or any rclone service (asks which when not given)
   cnc setup [name]   mount a linked cloud (iCloud at ~/iCloud) and sync marked
-                     folders every 5 minutes
+                     folders every 5 minutes (systemd on Linux, launchd on a Mac)
   cnc sync           sync the marked folders now (what the timer runs)
   cnc status         show linked clouds and synced folders
 `
@@ -37,7 +39,14 @@ func main() {
 	case "setup":
 		check(Setup(pickRemote(name)))
 	case "sync":
-		check(RunSync(func(s string) { fmt.Println(s) }))
+		rc, err := StartRC()
+		check(err)
+		check(RunSync(rc, func(s string) { fmt.Println(s) }))
+	case "mount": // what the mount service runs
+		if name == "" {
+			check(fmt.Errorf("usage: cnc mount <cloud>"))
+		}
+		check(Mount(name))
 	case "status":
 		status()
 	default:
@@ -45,18 +54,24 @@ func main() {
 	}
 }
 
+// quietRclone sends rclone's log to a file, so it never lands on the
+// screen of an interactive command.
+func quietRclone() {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		dir = filepath.Join(os.Getenv("HOME"), ".cache")
+	}
+	rcLogFile = filepath.Join(dir, "cnc", "rclone.log")
+}
+
 func runUI(args []string) {
+	quietRclone()
 	rc, err := StartRC()
 	check(err)
 	defer rc.Close()
 	wd, _ := os.Getwd()
 	left := Location{"", wd}
-	right := Location{"", os.Getenv("HOME")}
-	for _, r := range rc.Remotes() {
-		if r == "icloud" {
-			right = Location{"icloud", ""}
-		}
-	}
+	right := defaultRight(runtime.GOOS, os.Getenv("HOME"), rc.Remotes())
 	if len(args) > 0 {
 		left = parseLoc(args[0], wd)
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,8 +11,8 @@ import (
 )
 
 // Two-way sync: a local folder and a cloud folder kept the same with
-// rclone bisync. Changes on either side reach the other; the systemd
-// timer installed by `cnc setup` runs `cnc sync` every five minutes.
+// rclone bisync. Changes on either side reach the other; the timer
+// (systemd or launchd) installed by `cnc setup` runs `cnc sync` every five minutes.
 
 type SyncPair struct {
 	// Each side is a local path or "remote:path": any two places, so a
@@ -156,7 +155,7 @@ func ToggleSync(a, b Location) (on bool, pair SyncPair, err error) {
 }
 
 // MarkSynced records the result of a sync run done elsewhere (in cnc's
-// window, through rclone's daemon). A pair stopped meanwhile stays stopped.
+// window). A pair stopped meanwhile stays stopped.
 func MarkSynced(path1, path2 string, err error) {
 	UpdatePairs(func(ps []SyncPair) []SyncPair {
 		for i := range ps {
@@ -182,7 +181,7 @@ func bisyncParams(p SyncPair) map[string]any {
 	}
 }
 
-// StartSync runs one pair as a job of rclone's daemon, so cnc can show
+// StartSync runs one pair as an rclone job, so cnc can show
 // its progress and cancel it.
 func StartSync(rc *RC, p SyncPair) (int64, error) { return rc.Async("sync/bisync", bisyncParams(p)) }
 
@@ -191,7 +190,7 @@ func StartSync(rc *RC, p SyncPair) (int64, error) { return rc.Async("sync/bisync
 // Each result is written as soon as that pair is done, and only into a
 // pair that still exists, so pairs started or stopped in cnc meanwhile
 // stay as they were set.
-func RunSync(log func(string)) error {
+func RunSync(rc *RC, log func(string)) error {
 	var firstErr error
 	for _, p := range LoadPairs() {
 		if p.Mode != "" {
@@ -200,19 +199,13 @@ func RunSync(log func(string)) error {
 		if i := FindPair(LoadPairs(), parseSpec(p.Path1), parseSpec(p.Path2)); i < 0 {
 			continue // stopped while an earlier pair was syncing
 		}
-		args := []string{"bisync", p.Path1, p.Path2, "--create-empty-src-dirs", "--resilient", "--recover",
-			"--max-lock", "2m", "--conflict-resolve", "newer", "--conflict-loser", "num"}
-		if !p.Ready {
-			args = append(args, "--resync")
-		}
 		log(fmt.Sprintf("syncing %s ⇄ %s", p.Path1, p.Path2))
-		out, err := exec.Command("rclone", args...).CombinedOutput()
 		var runErr error
-		if err != nil {
-			runErr = fmt.Errorf("%s", lastLine(string(out)))
+		if err := rc.Call("sync/bisync", bisyncParams(p), nil); err != nil {
+			runErr = fmt.Errorf("%s", lastLine(err.Error()))
 			log("  error: " + runErr.Error())
 			if firstErr == nil {
-				firstErr = err
+				firstErr = runErr
 			}
 		} else {
 			log("  done")

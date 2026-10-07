@@ -8,12 +8,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/rclone/rclone/fs/config"
 )
 
 // "Keep it in the cloud": a local folder moves into a cloud folder and
@@ -244,11 +245,11 @@ func readAll(ctx context.Context, path string, buf []byte, j *localJob) error {
 // cache while it runs, so the mount is stopped for a moment (it refuses if
 // a file is open), the cached copies are removed, and it starts again.
 func Unpin(remote string, items []Location) error {
-	unit := "cnc-mount-" + remote + ".service"
-	if out, err := exec.Command("systemctl", "--user", "stop", unit).CombinedOutput(); err != nil {
-		return fmt.Errorf("could not pause the %s mount: %s", remote, strings.TrimSpace(string(out)))
+	resume, err := pauseMount(remote)
+	if err != nil {
+		return fmt.Errorf("could not pause the %s mount: %v", remote, err)
 	}
-	defer exec.Command("systemctl", "--user", "start", unit).Run()
+	defer resume()
 	if mounted(remote) {
 		return fmt.Errorf("a file in %s is still open; close it and try again", mountDir(remote))
 	}
@@ -295,9 +296,5 @@ func dirtyIn(meta string) string {
 }
 
 func vfsMetaDir(l Location) string {
-	base := os.Getenv("XDG_CACHE_HOME")
-	if base == "" {
-		base = filepath.Join(os.Getenv("HOME"), ".cache")
-	}
-	return filepath.Join(base, "rclone", "vfsMeta", l.Remote, filepath.FromSlash(l.Path))
+	return filepath.Join(config.GetCacheDir(), "vfsMeta", l.Remote, filepath.FromSlash(l.Path))
 }

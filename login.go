@@ -69,6 +69,7 @@ func (p prompter) secret(prompt string) string {
 // Login links a cloud. arg may name a provider ("icloud", "s3", "gdrive")
 // or an rclone backend type; without it, cnc asks.
 func Login(arg string) error {
+	quietRclone()
 	rc, err := StartRC()
 	if err != nil {
 		return err

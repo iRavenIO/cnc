@@ -18,7 +18,6 @@ func fakeCloud(t *testing.T) (*RC, string) {
 	conf := filepath.Join(t.TempDir(), "rclone.conf")
 	os.WriteFile(conf, []byte("[fake]\ntype = alias\nremote = "+cloud+"\n"), 0o600)
 	t.Setenv("RCLONE_CONFIG", conf)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // never the real sync.json
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	rc, err := StartRC()
@@ -150,7 +149,7 @@ func TestCloudRoundTrip(t *testing.T) {
 }
 
 func TestTwoWaySync(t *testing.T) {
-	_, cloud := fakeCloud(t)
+	rc, cloud := fakeCloud(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	local := t.TempDir()
 	os.WriteFile(filepath.Join(local, "from-pc.txt"), []byte("pc"), 0o644)
@@ -158,7 +157,7 @@ func TestTwoWaySync(t *testing.T) {
 	if on, _, err := ToggleSync(Location{"", local}, Location{"fake", ""}); !on || err != nil {
 		t.Fatalf("toggle: %v %v", on, err)
 	}
-	if err := RunSync(func(string) {}); err != nil {
+	if err := RunSync(rc, func(string) {}); err != nil {
 		t.Fatalf("first sync: %v (%s)", err, LoadPairs()[0].LastErr)
 	}
 	if _, err := os.Stat(filepath.Join(cloud, "from-pc.txt")); err != nil {
@@ -169,7 +168,7 @@ func TestTwoWaySync(t *testing.T) {
 	}
 	// A later change on the cloud side comes back on the next run.
 	os.WriteFile(filepath.Join(cloud, "later.txt"), []byte("new"), 0o644)
-	if err := RunSync(func(string) {}); err != nil {
+	if err := RunSync(rc, func(string) {}); err != nil {
 		t.Fatalf("second sync: %v (%s)", err, LoadPairs()[0].LastErr)
 	}
 	if b, _ := os.ReadFile(filepath.Join(local, "later.txt")); string(b) != "new" {
@@ -227,7 +226,7 @@ func TestSyncJobBetweenTwoClouds(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "rclone.conf")
 	os.WriteFile(conf, []byte("[one]\ntype = alias\nremote = "+cloudA+"\n[two]\ntype = alias\nremote = "+cloudB+"\n"), 0o600)
 	t.Setenv("RCLONE_CONFIG", conf)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	rc, err := StartRC()
 	if err != nil {
@@ -272,6 +271,10 @@ func TestCloudOfAndCache(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("RCLONE_CONFIG", filepath.Join(home, "rclone.conf"))
+	if _, err := StartRC(); err != nil { // points rclone's cache folder at the test's
+		t.Fatal(err)
+	}
 	os.MkdirAll(filepath.Join(home, "iCloud", "Backup"), 0o755)
 	os.Symlink(filepath.Join(home, "iCloud", "Backup"), filepath.Join(home, "Backup"))
 	c, ok := cloudOf(filepath.Join(home, "Backup"), []string{"s3", "icloud"})
@@ -307,7 +310,7 @@ func TestTerminalCommand(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "rclone.conf")
 	os.WriteFile(conf, []byte("[box]\ntype = sftp\nhost = zero2w\nuser = zero\nport = 2222\n[bucket]\ntype = s3\nprovider = Minio\n"), 0o600)
 	t.Setenv("RCLONE_CONFIG", conf)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	rc, err := StartRC()
 	if err != nil {
 		t.Fatal(err)
@@ -650,34 +653,6 @@ func TestPairsAreNotResurrected(t *testing.T) {
 	}
 }
 
-// Without a runtime directory the socket goes into a fresh private folder,
-// never a guessable name in /tmp.
-func TestSocketIsPrivate(t *testing.T) {
-	conf := filepath.Join(t.TempDir(), "rclone.conf")
-	os.WriteFile(conf, nil, 0o600)
-	t.Setenv("RCLONE_CONFIG", conf)
-	for _, rt := range []string{"", "open"} {
-		if rt == "open" {
-			rt = t.TempDir()
-			os.Chmod(rt, 0o777)
-		}
-		t.Setenv("XDG_RUNTIME_DIR", rt)
-		rc, err := StartRC()
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := filepath.Dir(rc.sock)
-		st, _ := os.Stat(dir)
-		if dir == rt || st.Mode().Perm() != 0o700 {
-			t.Fatalf("socket dir %s %v", dir, st.Mode())
-		}
-		rc.Close()
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Fatal("the private folder is removed on close")
-		}
-	}
-}
-
 // Editing a cloud file that is not mounted: the changed copy is uploaded.
 func TestEditedCloudFileIsUploaded(t *testing.T) {
 	rc, cloud := fakeCloud(t)
@@ -766,7 +741,7 @@ func TestSameFolderByAnotherWay(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "rclone.conf")
 	os.WriteFile(conf, []byte("[fake]\ntype = alias\nremote = "+cloud+"\n"), 0o600)
 	t.Setenv("RCLONE_CONFIG", conf)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	rc, err := StartRC()
 	if err != nil {
@@ -796,14 +771,10 @@ func TestSameFolderByAnotherWay(t *testing.T) {
 
 // A folder that holds a mount is never deleted or moved as a whole.
 func TestMountFolderIsNotDeleted(t *testing.T) {
-	data, err := os.ReadFile("/proc/self/mounts")
-	if err != nil {
-		t.Skip("no /proc")
-	}
 	var mp string
-	for _, line := range strings.Split(string(data), "\n") {
-		if f := strings.Fields(line); len(f) > 1 && f[1] != "/" && !strings.Contains(f[1], `\`) {
-			mp = f[1]
+	for _, e := range mountTable() {
+		if e.Point != "/" && !strings.Contains(e.Point, `\`) {
+			mp = e.Point
 			break
 		}
 	}

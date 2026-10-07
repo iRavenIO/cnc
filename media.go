@@ -60,11 +60,11 @@ func appCommand(path string, k fileKind) []string {
 				"--title=" + name + "  (q closes)", "--", path}
 		}
 	case kindImage:
-		if _, err := exec.LookPath("imv"); err == nil {
-			return append([]string{"imv", "-n", path, "--"}, siblingsOfKind(path, kindImage)...)
+		if argv := imageCommand(path, siblingsOfKind(path, kindImage)); argv != nil {
+			return argv
 		}
 	}
-	return []string{"xdg-open", path}
+	return openCommand(path)
 }
 
 // siblingsOfKind lists the files of a kind next to path, in name order.
@@ -105,8 +105,8 @@ func launch(argv []string) (*exec.Cmd, error) {
 // not in /tmp (RAM on most Linux systems, where a big video does not fit),
 // and only this user can read it.
 func openCacheDir() string {
-	base := os.Getenv("XDG_CACHE_HOME")
-	if base == "" {
+	base, err := os.UserCacheDir()
+	if err != nil {
 		base = filepath.Join(os.Getenv("HOME"), ".cache")
 	}
 	return filepath.Join(base, "cnc", "open")
@@ -149,7 +149,7 @@ func cleanOpenCache() {
 			return nil
 		}
 		if info, err := d.Info(); err == nil && time.Since(info.ModTime()) > 24*time.Hour {
-			if st, ok := info.Sys().(*syscall.Stat_t); ok && time.Since(time.Unix(st.Atim.Unix())) < 24*time.Hour {
+			if at, ok := accessTime(info); ok && time.Since(at) < 24*time.Hour {
 				return nil // opened recently
 			}
 			os.Remove(p)

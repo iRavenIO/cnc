@@ -1,7 +1,7 @@
 # cnc
 
 Two panes for your disk and your clouds, like Norton Commander, with Vim
-keys. It sits on top of [rclone](https://rclone.org), so iCloud Drive
+keys. rclone is built in (one file, nothing else to install), so iCloud Drive
 works today and S3, Google Drive, Dropbox, OneDrive and the rest of
 rclone's backends work the same way once linked.
 
@@ -16,7 +16,7 @@ rclone's backends work the same way once linked.
 - Sync any two places (this computer, iCloud, a second iCloud, S3, Google
   Drive ...): open them in the two panes and press F9.
   - 1, two-way: both keep everything and stay the same, every five minutes
-    (rclone bisync).
+    (rclone bisync, built in).
   - 2, keep it in the right pane: the left folder is copied to the right
     (cloud) folder, checked, deleted here, and replaced by a link. It still
     lists everything and opens like before; files download when opened.
@@ -42,19 +42,60 @@ rclone's backends work the same way once linked.
 - `p` keeps files in the mount's cache, which holds up to 20 GB for up to
   30 days; rclone may drop older ones after that (they download again when
   opened). `u` refuses files whose changes are not uploaded yet.
-- Colours follow the current Omarchy theme.
+- Colours follow the current Omarchy theme when there is one, and a
+  built-in dark theme otherwise (a Mac).
 
-## Requirements
+## Install
 
-- rclone 1.69 or newer (iCloud Drive backend), FUSE (`fusermount3`)
+cnc is one self-contained file per system, with rclone inside it. Download
+the one for your machine from `dist/` (or build them all with `make dist`),
+and put it on your PATH:
+
+| System | File |
+|---|---|
+| Mac, Apple silicon | `cnc-darwin-arm64` |
+| Mac, Intel | `cnc-darwin-amd64` |
+| Linux, ARM | `cnc-linux-arm64` |
+| Linux, x86-64 | `cnc-linux-amd64` |
+
+```
+install -m755 cnc-linux-arm64 ~/.local/bin/cnc     # or /usr/local/bin/cnc
+```
+
+From source: `make build` (Go 1.27, no cgo, no other tools).
+
 - For iCloud: Advanced Data Protection off, and "Access iCloud Data on the
   Web" on. Apple asks to sign in again every 30 days.
+- Linux: `fusermount3` (package `fuse3`) and FUSE in the kernel are needed
+  for `cnc setup` (the mount) and nothing else. It is the one thing cnc
+  does not carry. Browsing, copying and syncing work without it.
+- Mac: nothing to install. The mount uses rclone's `nfsmount`: cnc serves
+  the cloud as NFS on localhost and mounts it with macOS's own NFS client,
+  so macFUSE is not needed. `cnc setup` asks macOS to run a LaunchAgent
+  (`~/Library/LaunchAgents/io.cnc.mount.<cloud>.plist`) for the mount and
+  another (`io.cnc.sync`, every 300 seconds) for the sync timer; logs are
+  in `~/Library/Logs/cnc-*.log`. A cnc downloaded from a browser may need
+  `xattr -d com.apple.quarantine cnc` once.
+- On a Mac, iCloud Drive is already there: F10 lists it as "iCloud Drive
+  (this Mac)" (`~/Library/Mobile Documents/com~apple~CloudDocs`), and it is
+  the right pane at start when no `icloud` cloud is linked. Link `icloud`
+  with `cnc login` only to reach a second Apple ID, or to sync it like any
+  other cloud.
+- On Linux the mount is a systemd user service
+  (`~/.config/systemd/user/cnc-mount-<cloud>.service`) running `cnc mount`,
+  and the sync timer is `cnc-sync.timer`.
+- Opening files: `open` on a Mac (photos in Preview, music and video in
+  mpv when it is installed, else the default app), `xdg-open` on Linux
+  (mpv and imv when installed). `T` opens Ghostty, iTerm or Terminal on a
+  Mac.
+- rclone's own cache lives in rclone's usual place (`~/.cache/rclone` on
+  Linux, `~/Library/Caches/rclone` on a Mac); its log for the commander is
+  `cnc/rclone.log` next to it. Your `rclone.conf` (or `RCLONE_CONFIG`) is
+  used as it is, so clouds linked with a separate rclone work too.
 
 ## Use
 
 ```
-go build -o cnc . && install -m755 cnc ~/.local/bin/cnc
-
 cnc login          # pick a cloud: iCloud, Google Drive, S3, Dropbox, OneDrive, SFTP, any rclone service
 cnc login icloud   # or name it: Apple ID, password, 2FA code
 cnc setup          # mount it (iCloud at ~/iCloud) and start the sync timer
@@ -63,8 +104,8 @@ cnc ~/Sites icloud:Documents
 cnc status         # linked clouds and synced folders
 ```
 
-Passwords and keys go straight to rclone over a private socket; cnc keeps
-no copy of them. In the commander, `F10` then "link a cloud" does the same.
+Passwords and keys go straight to rclone inside cnc; cnc keeps no copy of
+them.
 
 ## Keys
 
@@ -80,7 +121,7 @@ no copy of them. In the commander, `F10` then "link a cloud" does the same.
 | `F2` `r` `Shift+F6` | rename |
 | `F7` `n` | new folder |
 | `F8` `dd` `Del` | delete (asks first; `y` or `Enter` confirms, `n` or `Esc` does not) |
-| `Enter` / `o` | open: videos and music in mpv, photos in imv (←/→ for the rest of the folder), other files in their app; cloud files are downloaded first |
+| `Enter` / `o` | open: videos and music in mpv, photos in imv (←/→ for the rest of the folder; Preview on a Mac), other files in their app; cloud files are downloaded first |
 | `X` | close the app opened from cnc |
 | `F3` `v` / `F4` `e` | view / edit text |
 | `F9` `s` | sync the two panes: 1 two-way, 2 keep it in the right pane |

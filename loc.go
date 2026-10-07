@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/rclone/rclone/fs/config"
 )
 
 // A Location is a directory on this computer (Remote == "") or on a cloud
@@ -84,6 +86,31 @@ func mountDir(remote string) string {
 		name = "iCloud"
 	}
 	return filepath.Join(os.Getenv("HOME"), name)
+}
+
+// nativeICloud is the iCloud Drive folder a Mac already has, or "".
+func nativeICloud(home string) string {
+	p := filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs")
+	if st, err := os.Stat(p); err == nil && st.IsDir() {
+		return p
+	}
+	return ""
+}
+
+// defaultRight is the right pane at start: an iCloud remote, else on a
+// Mac its own iCloud Drive, else the home folder.
+func defaultRight(goos, home string, remotes []string) Location {
+	for _, r := range remotes {
+		if r == "icloud" {
+			return Location{"icloud", ""}
+		}
+	}
+	if goos == "darwin" {
+		if p := nativeICloud(home); p != "" {
+			return Location{"", p}
+		}
+	}
+	return Location{"", home}
 }
 
 type Entry struct {
@@ -168,13 +195,10 @@ func sortEntries(es []Entry) {
 }
 
 // vfsCacheDir is where rclone's mount keeps downloaded copies of a cloud
-// directory's files.
+// directory's files: in rclone's own cache folder (os.UserCacheDir/rclone,
+// ~/Library/Caches/rclone on a Mac), which is asked rather than guessed.
 func vfsCacheDir(l Location) string {
-	base := os.Getenv("XDG_CACHE_HOME")
-	if base == "" {
-		base = filepath.Join(os.Getenv("HOME"), ".cache")
-	}
-	return filepath.Join(base, "rclone", "vfs", l.Remote, filepath.FromSlash(l.Path))
+	return filepath.Join(config.GetCacheDir(), "vfs", l.Remote, filepath.FromSlash(l.Path))
 }
 
 // ---------- operations, all through rclone so local and cloud are alike ----------

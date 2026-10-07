@@ -201,7 +201,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if len(ids) > 0 && !m.polling {
-			// rclone is asked off the UI thread, so a busy daemon never
+			// rclone is asked off the UI thread, so a busy cloud never
 			// freezes the screen.
 			m.polling = true
 			rc := m.rc
@@ -538,7 +538,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else if key == "alt+2" {
 			m.active = 1
 		}
-		m.drives = append(append([]string{"local"}, m.rc.Remotes()...), "+")
+		m.drives = driveList(os.Getenv("HOME"), m.rc.Remotes())
 		m.types = m.rc.Types()
 		m.driveSel = 0
 		m.mode = modeDrives
@@ -676,10 +676,25 @@ func (m *model) enter() tea.Cmd {
 	return m.load(m.active)
 }
 
+// macICloud stands in the drive list for the Mac's own iCloud Drive.
+const macICloud = "icloud-this-mac"
+
+// driveList is what F10 offers: this computer, the Mac's iCloud Drive when
+// it has one, every linked cloud, and the link-a-cloud entry.
+func driveList(home string, remotes []string) []string {
+	out := []string{"local"}
+	if nativeICloud(home) != "" {
+		out = append(out, macICloud)
+	}
+	return append(append(out, remotes...), "+")
+}
+
 func (m *model) openDrive(name string) tea.Cmd {
 	p := m.pane()
 	if name == "local" {
 		p.loc = Location{"", os.Getenv("HOME")}
+	} else if name == macICloud {
+		p.loc = Location{"", nativeICloud(os.Getenv("HOME"))}
 	} else {
 		p.loc = Location{name, ""}
 	}
@@ -756,31 +771,6 @@ func (m *model) canon(l Location) Location {
 		return Location{"", real}
 	}
 	return l
-}
-
-// holdsMount names a disk or cloud mounted at a local path or inside it:
-// deleting or moving that folder would go into the mount and empty it.
-func holdsMount(path string) string {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		real = path
-	}
-	data, err := os.ReadFile("/proc/self/mounts")
-	if err != nil {
-		return ""
-	}
-	unesc := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		mp := unesc.Replace(f[1])
-		if mp == real || strings.HasPrefix(mp, strings.TrimSuffix(real, "/")+"/") {
-			return mp
-		}
-	}
-	return ""
 }
 
 // source is where a copy reads an entry from. A link is followed: a
@@ -1090,7 +1080,7 @@ func (m *model) toggleSync() tea.Cmd {
 	return nil
 }
 
-// syncNow runs a pair in the daemon, with the progress window.
+// syncNow runs a pair in rclone, with the progress window.
 func (m *model) syncNow(p SyncPair) {
 	id, err := StartSync(m.rc, p)
 	m.startJob("sync "+short(p.Path1)+" ⇄ "+short(p.Path2), id, err)
@@ -1227,16 +1217,6 @@ type execMsg struct {
 type editedMsg struct {
 	path string
 	dst  Location
-}
-
-func mounted(remote string) bool {
-	data, err := os.ReadFile("/proc/self/mounts")
-	if err != nil {
-		return false
-	}
-	// /proc/self/mounts writes spaces, tabs and backslashes as octal escapes.
-	dir := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`).Replace(mountDir(remote))
-	return strings.Contains(string(data), " "+dir+" fuse.rclone ")
 }
 
 func pager() string {
@@ -1457,6 +1437,8 @@ func (m model) drivesView() string {
 		switch d {
 		case "local":
 			label = "\U000F02CA  this computer"
+		case macICloud:
+			label = serviceIcon("iclouddrive") + "  iCloud Drive (this Mac)"
 		case "+":
 			label = "+  link a cloud…"
 		default:

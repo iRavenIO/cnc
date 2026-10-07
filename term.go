@@ -2,9 +2,7 @@ package main
 
 import (
 	"fmt"
-	"os/exec"
 	"strings"
-	"syscall"
 )
 
 // Shift+T opens a terminal where the pane is: a shell in the folder on
@@ -46,31 +44,30 @@ func terminalCommand(rc *RC, l Location) ([]string, error) {
 	return nil, fmt.Errorf("%s has no shell; mount it with cnc setup %s to open a terminal in it", l.Remote, l.Remote)
 }
 
-// openTerminal starts a new terminal window, detached from cnc.
-func openTerminal(argv []string) error {
-	launcher := "xdg-terminal-exec"
-	if _, err := exec.LookPath(launcher); err != nil {
-		launcher = ""
-		for _, t := range []string{"foot", "alacritty", "kitty", "ghostty"} {
-			if _, err := exec.LookPath(t); err == nil {
-				launcher = t
-				break
-			}
-		}
+// macTerminal builds the command that opens argv in a new window of a
+// Mac terminal app: Ghostty, iTerm or Terminal, the first one installed
+// (have says whether an app is installed).
+func macTerminal(have func(app string) bool, argv []string) []string {
+	line := make([]string, len(argv))
+	for i, a := range argv {
+		line[i] = shellQuote(a)
 	}
-	if launcher == "" {
-		return fmt.Errorf("no terminal found")
+	cmdline := strings.Join(line, " ")
+	// AppleScript strings: backslash and double quote are escaped.
+	script := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(cmdline)
+	switch {
+	case have("Ghostty"):
+		return append([]string{"open", "-na", "Ghostty", "--args", "-e"}, argv...)
+	case have("iTerm"):
+		return []string{"osascript",
+			"-e", `tell application "iTerm"`,
+			"-e", "activate",
+			"-e", `create window with default profile command "` + script + `"`,
+			"-e", "end tell"}
 	}
-	args := argv
-	if launcher == "foot" || launcher == "ghostty" || launcher == "alacritty" {
-		args = append([]string{"-e"}, argv...)
-	}
-	cmd := exec.Command(launcher, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go cmd.Wait()
-	return nil
+	return []string{"osascript",
+		"-e", `tell application "Terminal"`,
+		"-e", "activate",
+		"-e", `do script "` + script + `"`,
+		"-e", "end tell"}
 }

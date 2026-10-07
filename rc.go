@@ -1,137 +1,113 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/http"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"syscall"
-	"time"
+	"sync"
+
+	_ "github.com/rclone/rclone/backend/all"
+	_ "github.com/rclone/rclone/cmd/bisync"
+	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/config/configfile"
+	rlog "github.com/rclone/rclone/fs/log"
+	_ "github.com/rclone/rclone/fs/operations"
+	_ "github.com/rclone/rclone/fs/sync"
+	"github.com/rclone/rclone/librclone/librclone"
 )
 
-// cnc drives rclone through its remote-control daemon. One daemon serves
-// the whole session, so cloud logins and directory caches are reused, and
-// it listens on a socket in a directory only this user can enter (the
-// runtime directory, or a fresh private one): nothing else on the machine
-// can talk to it, and no password ever shows up in a process list.
+// cnc has rclone inside it as a library: no daemon, no socket, no second
+// program to install. Calls go straight to rclone's remote-control
+// methods in this process, so cloud logins and directory caches are
+// reused for the whole session.
 
-type RC struct {
-	sock   string
-	tmpDir string // made for the socket when there is no runtime directory
-	cmd    *exec.Cmd
-	exited chan struct{}
-	http   *http.Client
-}
+// rcLogFile, when set before StartRC, takes rclone's log so nothing it
+// says lands on cnc's screen. Sync and mount leave it empty: their
+// output belongs to the service manager's log.
+var rcLogFile string
 
-// sockDir is a directory only this user can enter.
-func sockDir() (dir string, made bool, err error) {
-	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
-		if st, err := os.Stat(d); err == nil && st.IsDir() && st.Mode().Perm()&0o077 == 0 && ownedByMe(st) {
-			return d, false, nil
-		}
+var rcOnce sync.Once
+
+// RC is rclone running in this process.
+type RC struct{}
+
+// userCacheDir is where rclone puts its caches (os.UserCacheDir, plus
+// "rclone"): ~/.cache/rclone on Linux, ~/Library/Caches/rclone on macOS.
+func userCacheDir() string {
+	dir, err := os.UserCacheDir()
+	if err != nil || dir == "" {
+		dir = os.TempDir()
 	}
-	d, err := os.MkdirTemp("", "cnc-") // 0700
-	return d, err == nil, err
+	return filepath.Join(dir, "rclone")
 }
 
-func ownedByMe(st os.FileInfo) bool {
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	return ok && int(sys.Uid) == os.Getuid()
-}
-
+// StartRC sets rclone up. The config file is the usual rclone one, or
+// RCLONE_CONFIG when that is set; it is read again on every call, so a
+// changed environment is followed.
 func StartRC() (*RC, error) {
-	if _, err := exec.LookPath("rclone"); err != nil {
-		return nil, errors.New("rclone is not installed (pacman -S rclone)")
+	rcOnce.Do(func() {
+		rlog.InitLogging()
+		accounting.Start(context.Background())
+	})
+	if rcLogFile != "" {
+		if err := os.MkdirAll(filepath.Dir(rcLogFile), 0o700); err == nil {
+			if f, err := os.OpenFile(rcLogFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+				rlog.Handler.SetOutput(func(_ slog.Level, text string) { f.WriteString(text) })
+				rcLogFile = ""
+			}
+		}
 	}
-	dir, made, err := sockDir()
-	if err != nil {
+	if p, ok := os.LookupEnv("RCLONE_CONFIG"); ok {
+		if err := config.SetConfigPath(p); err != nil {
+			return nil, err
+		}
+	}
+	if err := config.SetCacheDir(userCacheDir()); err != nil {
 		return nil, err
 	}
-	sock := filepath.Join(dir, fmt.Sprintf("cnc-%d.sock", os.Getpid()))
-	os.Remove(sock)
-	cmd := exec.Command("rclone", "rcd", "--rc-addr", "unix://"+sock, "--rc-no-auth")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
-	if err := cmd.Start(); err != nil {
-		if made {
-			os.RemoveAll(dir)
-		}
+	configfile.Install()
+	cache.Clear() // remotes opened under an earlier config
+	if _, err := rpc("rc/noop", nil); err != nil {
 		return nil, err
 	}
-	r := &RC{sock: sock, cmd: cmd, exited: make(chan struct{}), http: &http.Client{
-		Timeout: 5 * time.Minute, // a hung daemon must not hang cnc for ever
-		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-		}},
-	}}
-	if made {
-		r.tmpDir = dir
-	}
-	go func() { cmd.Wait(); close(r.exited) }()
-	for i := 0; i < 100; i++ {
-		select {
-		case <-r.exited:
-			r.Close()
-			return nil, errors.New("rclone stopped right after starting")
-		default:
-		}
-		if st, err := os.Lstat(sock); err == nil && st.Mode()&os.ModeSocket != 0 && ownedByMe(st) &&
-			r.Call("rc/noop", nil, nil) == nil {
-			return r, nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	r.Close()
-	return nil, errors.New("rclone did not start")
+	return &RC{}, nil
 }
 
-func (r *RC) Close() {
-	if r.cmd != nil && r.cmd.Process != nil {
-		select {
-		case <-r.exited:
-		default:
-			r.cmd.Process.Signal(syscall.SIGTERM)
-			<-r.exited
-		}
-	}
-	os.Remove(r.sock)
-	if r.tmpDir != "" {
-		os.RemoveAll(r.tmpDir)
-	}
-}
+func (r *RC) Close() {}
 
-// Call runs one rc method with in as JSON and decodes the answer into out.
-func (r *RC) Call(method string, in, out any) error {
+func rpc(method string, in any) (json.RawMessage, error) {
 	if in == nil {
 		in = map[string]any{}
 	}
 	body, err := json.Marshal(in)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	resp, err := r.http.Post("http://rclone/"+method, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	var raw json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
+	out, status := librclone.RPC(method, string(body))
+	if status != 200 {
 		var e struct {
 			Error string `json:"error"`
 		}
-		json.Unmarshal(raw, &e)
+		json.Unmarshal([]byte(out), &e)
 		if e.Error == "" {
-			e.Error = resp.Status
+			e.Error = fmt.Sprintf("rclone: status %d", status)
 		}
-		return errors.New(e.Error)
+		return nil, errors.New(e.Error)
+	}
+	return json.RawMessage(out), nil
+}
+
+// Call runs one rc method with in as JSON and decodes the answer into out.
+func (r *RC) Call(method string, in, out any) error {
+	raw, err := rpc(method, in)
+	if err != nil {
+		return err
 	}
 	if out != nil {
 		return json.Unmarshal(raw, out)
