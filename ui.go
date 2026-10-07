@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -63,6 +64,8 @@ type model struct {
 	drives    []string
 	driveSel  int
 	help      bool
+	player    *exec.Cmd // the app opened last for a file (X closes it)
+	playing   string
 	progress  bool // the progress window is open (Esc/c cancels, b hides it)
 	types     map[string]string
 }
@@ -234,6 +237,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case flashMsg:
 		m.say(string(msg))
 		return m, nil
+	case playerMsg:
+		if m.player != nil && m.player.Process != nil {
+			syscall.Kill(-m.player.Process.Pid, syscall.SIGTERM) // one player at a time
+		}
+		m.player, m.playing = msg.cmd, msg.name
+		m.say("opened " + msg.name + " in its own window · X closes it")
+		return m, nil
 	case selectMsg:
 		m.panes[msg.pane].selectName(msg.name)
 		return m, nil
@@ -402,6 +412,12 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+r":
 		cmd := m.reloadAll()
 		return m, cmd
+	case "X":
+		if m.player != nil && m.player.Process != nil {
+			syscall.Kill(-m.player.Process.Pid, syscall.SIGTERM) // the whole app, not just its launcher
+			m.say("closed " + m.playing)
+			m.player, m.playing = nil, ""
+		}
 	case "T":
 		loc, rc := m.pane().loc, m.rc
 		return m, func() tea.Msg {
@@ -441,7 +457,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		cmd := m.openWith(editor())
 		return m, cmd
 	case "o":
-		cmd := m.openWith("xdg-open")
+		cmd := m.openWith("")
 		return m, cmd
 	case "f5", "c":
 		cmd := m.copyMarked()
@@ -542,7 +558,7 @@ func (m *model) enter() tea.Cmd {
 		return nil
 	}
 	if !e.Dir {
-		return m.openWith("xdg-open")
+		return m.openWith("")
 	}
 	p.loc, p.filter, p.marked, p.cursor, p.top = p.loc.Join(e.Name), "", map[string]bool{}, 0, 0
 	return m.load(m.active)
@@ -709,9 +725,9 @@ func runSyncCmd() tea.Cmd {
 	}
 }
 
-// openWith opens the file under the cursor with a program. Cloud files
-// are read through the mount (downloading on demand) or, without the
-// mount, fetched to a temporary copy first.
+// openWith opens the file under the cursor: prog "" picks an app by the
+// kind of file (in its own window), otherwise prog runs inside cnc's
+// terminal (pager, editor). Cloud files are downloaded first.
 func (m *model) openWith(prog string) tea.Cmd {
 	p := m.pane()
 	e := p.current()
@@ -719,20 +735,61 @@ func (m *model) openWith(prog string) tea.Cmd {
 		return nil
 	}
 	loc := p.loc.Join(e.Name)
-	rc := m.rc
-	return func() tea.Msg {
-		path, err := localCopy(rc, loc)
+	k := kindOf(e.Name)
+	switch {
+	case prog == "" && k == kindText:
+		prog = pager()
+	case prog == pager() && k != kindText && k != kindOther:
+		prog = "" // F3 on a photo, a video or a PDF: show it in its app
+	}
+	open := func(path string) tea.Msg {
+		if prog != "" {
+			return execMsg{prog, path}
+		}
+		cmd, err := launch(appCommand(path, k))
 		if err != nil {
 			return errMsg{err}
 		}
-		if prog == "xdg-open" {
-			cmd := exec.Command("xdg-open", path)
-			cmd.Start()
-			go cmd.Wait()
-			return flashMsg("opened " + e.Name)
+		if k == kindVideo || k == kindAudio || k == kindImage {
+			return playerMsg{cmd, e.Name}
 		}
-		return execMsg{prog, path}
+		return flashMsg("opened " + e.Name)
 	}
+	// A folder kept in the cloud is read through the mount; playing from
+	// there stutters, so fetch the file whole first, like any cloud file.
+	if loc.Local() && e.InCloud && !e.Cached {
+		if c, ok := cloudOf(p.loc.Path, m.rc.Remotes()); ok {
+			loc = c.Join(e.Name)
+		}
+	}
+	if loc.Local() {
+		return func() tea.Msg { return open(loc.Path) }
+	}
+	if haveTempCopy(loc, e.Size) {
+		path := tempCopyPath(loc)
+		return func() tea.Msg { return open(path) }
+	}
+	dst := tempCopyPath(loc)
+	os.MkdirAll(filepath.Dir(dst), 0o700)
+	id, err := m.rc.Async("operations/copyfile", map[string]any{
+		"srcFs": loc.fs(), "srcRemote": loc.remote(), "dstFs": "/", "dstRemote": strings.TrimPrefix(dst, "/"),
+	})
+	m.startJob("download "+e.Name+" to open it", id, err)
+	if err == nil {
+		m.jobs[len(m.jobs)-1].then = func(m *model, ok bool, _ JobStatus) tea.Cmd {
+			if !ok {
+				return nil
+			}
+			return func() tea.Msg { return open(dst) }
+		}
+	}
+	return nil
+}
+
+// playerMsg: an app was opened for a file; X closes it.
+type playerMsg struct {
+	cmd  *exec.Cmd
+	name string
 }
 
 type execMsg struct{ prog, path string }
@@ -939,6 +996,9 @@ func (m model) statusLine() string {
 		if m.pending != "" {
 			left += s.dim.Render(" " + m.pending + "…")
 		}
+		if m.playing != "" {
+			left += " " + s.green.Render("▶ "+m.playing) + s.dim.Render(" (X closes)")
+		}
 		if m.flash != "" {
 			left += " " + s.yellow.Render(m.flash)
 		}
@@ -1001,7 +1061,7 @@ func (m model) helpView() string {
 		title("Files") + s.dim.Render("  marked, else the cursor"),
 		h("Space Insert", "mark · * invert · Esc"), h("F5 c yy", "copy to other pane"), h("F6 m", "move to other pane"),
 		h("F2 r", "rename"), h("F7 n", "new folder"), h("F8 dd Del", "delete (asks first)"),
-		h("F3 v", "view ($PAGER)"), h("F4 e", "edit ($EDITOR)"), h("o", "open with its app"),
+		h("Enter o", "open: video/music mpv, photos imv"), h("F3 v F4 e", "view / edit text"), h("X", "close the opened app"),
 		h("F9 s", "sync: 1 two-way, 2 keep in right"), h("p / u", "download here / free space"),
 		"",
 		title("Marks"),

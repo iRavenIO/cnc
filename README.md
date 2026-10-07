@@ -55,7 +55,9 @@ no copy of them. In the commander, `F11` then "link a cloud" does the same.
 | `F2` `r` | rename |
 | `F7` `n` | new folder |
 | `F8` `dd` `Del` | delete (asks first) |
-| `F3` `v` / `F4` `e` / `o` | view, edit, open with its app |
+| `Enter` / `o` | open: videos and music in mpv, photos in imv (←/→ for the rest of the folder), other files in their app; cloud files are downloaded first |
+| `X` | close the app opened from cnc |
+| `F3` `v` / `F4` `e` | view / edit text |
 | `F9` `s` | sync the two panes: 1 two-way, 2 keep it in the right pane |
 | `p` / `u` | download here / free the space (cloud files) |
 | `w` | progress window |

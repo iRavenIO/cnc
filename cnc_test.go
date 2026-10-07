@@ -274,3 +274,40 @@ func TestTerminalCommand(t *testing.T) {
 		t.Fatal("an unmounted S3 bucket has no shell")
 	}
 }
+
+func TestKindsAndApps(t *testing.T) {
+	for name, want := range map[string]fileKind{"a.MP4": kindVideo, "b.flac": kindAudio, "c.HEIC": kindImage, "d.md": kindText, "e.pdf": kindPDF, "f.zip": kindOther} {
+		if got := kindOf(name); got != want {
+			t.Errorf("kindOf(%s) = %v, want %v", name, got, want)
+		}
+	}
+	dir := t.TempDir()
+	for _, n := range []string{"b.jpg", "a.png", "notes.txt", "c.webp"} {
+		os.WriteFile(filepath.Join(dir, n), nil, 0o644)
+	}
+	if got := siblingsOfKind(filepath.Join(dir, "b.jpg"), kindImage); len(got) != 3 || filepath.Base(got[0]) != "a.png" {
+		t.Fatalf("siblings: %v", got)
+	}
+	if argv := appCommand("/x/movie.mkv", kindVideo); argv[0] != "mpv" || argv[len(argv)-1] != "/x/movie.mkv" {
+		t.Fatalf("video: %v", argv)
+	}
+	if argv := appCommand("/x/doc.zip", kindOther); argv[0] != "xdg-open" {
+		t.Fatalf("other: %v", argv)
+	}
+	if p := tempCopyPath(Location{"icloud", "Movies/a.mp4"}); !strings.HasSuffix(p, filepath.Join("cnc", "icloud", "Movies", "a.mp4")) {
+		t.Fatalf("temp path: %s", p)
+	}
+}
+
+func TestLaunchIsSilentAndDetached(t *testing.T) {
+	cmd, err := launch([]string{"sh", "-c", "echo should-not-show; sleep 0.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setsid {
+		t.Fatal("the app must run in its own session")
+	}
+	if f, ok := cmd.Stdout.(*os.File); !ok || f.Name() != os.DevNull {
+		t.Fatal("the app's output must not reach cnc's screen")
+	}
+}
