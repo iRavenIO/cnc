@@ -24,15 +24,16 @@ rclone's backends work the same way once linked.
 ```
 go build -o cnc . && install -m755 cnc ~/.local/bin/cnc
 
-cnc login          # link iCloud Drive: Apple ID, password, 2FA code
-cnc setup          # mount it at ~/iCloud and start the sync timer
+cnc login          # pick a cloud: iCloud, Google Drive, S3, Dropbox, OneDrive, SFTP, any rclone service
+cnc login icloud   # or name it: Apple ID, password, 2FA code
+cnc setup          # mount it (iCloud at ~/iCloud) and start the sync timer
 cnc                # left: this folder, right: iCloud
 cnc ~/Sites icloud:Documents
 cnc status         # linked clouds and synced folders
 ```
 
-The password goes straight to rclone over a private socket; cnc keeps no
-copy of it.
+Passwords and keys go straight to rclone over a private socket; cnc keeps
+no copy of them. In the commander, `D` then "link a cloud" does the same.
 
 ## Keys
 

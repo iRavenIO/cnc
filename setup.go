@@ -1,86 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"golang.org/x/term"
 )
-
-// ---------- cnc login: link a cloud through rclone, without the password
-// ever touching a command line ----------
-
-type configAnswer struct {
-	State  string `json:"State"`
-	Option *struct {
-		Name       string `json:"Name"`
-		Help       string `json:"Help"`
-		IsPassword bool   `json:"IsPassword"`
-		Default    any    `json:"Default"`
-	} `json:"Option"`
-	Error string `json:"Error"`
-}
-
-func Login(name string) error {
-	rc, err := StartRC()
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-	in := bufio.NewReader(os.Stdin)
-	ask := func(prompt string, secret bool) string {
-		fmt.Print(prompt)
-		if secret {
-			b, _ := term.ReadPassword(int(os.Stdin.Fd()))
-			fmt.Println()
-			return string(b)
-		}
-		s, _ := in.ReadString('\n')
-		return strings.TrimSpace(s)
-	}
-	fmt.Println("Link iCloud Drive to cnc.")
-	fmt.Println("Advanced Data Protection must be off and \"Access iCloud Data on the Web\" on.")
-	fmt.Println("Your password goes straight to rclone, which uses Apple's web sign-in (SRP); cnc keeps no copy.")
-	fmt.Println()
-	appleID := ask("Apple ID (email): ", false)
-	password := ask("Apple ID password: ", true)
-
-	var ans configAnswer
-	err = rc.Call("config/create", map[string]any{
-		"name": name, "type": "iclouddrive",
-		"parameters": map[string]any{"apple_id": appleID, "password": password},
-		"opt":        map[string]any{"obscure": true, "nonInteractive": true},
-	}, &ans)
-	password = ""
-	for err == nil && ans.State != "" {
-		if ans.Error != "" {
-			fmt.Println("Apple says:", ans.Error)
-		}
-		if ans.Option == nil {
-			break
-		}
-		help := strings.TrimSpace(strings.SplitN(ans.Option.Help, "\n", 2)[0])
-		reply := ask(help+": ", ans.Option.IsPassword)
-		err = rc.Call("config/update", map[string]any{
-			"name": name, "parameters": map[string]any{},
-			"opt": map[string]any{"continue": true, "state": ans.State, "result": reply, "nonInteractive": true, "obscure": true},
-		}, &ans)
-	}
-	if err != nil {
-		return err
-	}
-	if ans.Error != "" {
-		return fmt.Errorf("%s", ans.Error)
-	}
-	saveLoginTime(name)
-	fmt.Printf("Linked as %q. Run `cnc setup` once to mount it at %s and start syncing.\n", name, mountDir(name))
-	return nil
-}
 
 func loginFile(name string) string { return filepath.Join(configDir(), "login-"+name) }
 

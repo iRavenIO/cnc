@@ -142,3 +142,28 @@ func TestLocations(t *testing.T) {
 		t.Fatal("rclone names")
 	}
 }
+
+func TestFriendlyErrors(t *testing.T) {
+	raw := `validate2FACode failed: HTTP error 400 (400 ) returned body: "{\n  \"service_errors\" : [ {\n    \"code\" : \"-21669\",\n    \"title\" : \"Incorrect Verification Code\",\n    \"message\" : \"Incorrect verification code.\",\n    \"suppressDismissal\" : false\n  } ],\n  \"hasError\" : true\n}"`
+	if got := friendly(raw); got != "That code was wrong or has expired. Use the newest code from your phone." {
+		t.Fatalf("friendly: %q", got)
+	}
+	if got := friendly("plain error"); got != "plain error" {
+		t.Fatalf("plain: %q", got)
+	}
+}
+
+func TestFindProvider(t *testing.T) {
+	if p, ok := findProvider("s3"); !ok || p.typ != "s3" || p.label == "s3" {
+		t.Fatal("known provider by name")
+	}
+	if p, ok := findProvider("gdrive"); !ok || p.typ != "drive" {
+		t.Fatal("google drive by its cnc name")
+	}
+	if p, ok := findProvider("webdav"); !ok || p.typ != "webdav" {
+		t.Fatal("any rclone type")
+	}
+	if _, ok := findProvider(""); ok {
+		t.Fatal("no argument should ask")
+	}
+}

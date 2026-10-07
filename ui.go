@@ -224,6 +224,9 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.driveSel = max(0, m.driveSel-1)
 		case "enter", "l":
 			m.mode = modeNormal
+			if m.drives[m.driveSel] == "+" {
+				return m, tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press D to open the new cloud") })
+			}
 			return m, m.openDrive(m.drives[m.driveSel])
 		case "esc", "q", "h":
 			m.mode = modeNormal
@@ -307,7 +310,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else if key == "alt+2" {
 			m.active = 1
 		}
-		m.drives = append([]string{"local"}, m.rc.Remotes()...)
+		m.drives = append(append([]string{"local"}, m.rc.Remotes()...), "+")
 		m.driveSel = 0
 		m.mode = modeDrives
 	case "f3", "v":
@@ -671,6 +674,8 @@ func (m *model) command(line string) tea.Cmd {
 		}
 	case "h", "help":
 		m.help = true
+	case "login":
+		return tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press D to open the new cloud") })
 	default:
 		m.say("unknown command: " + f[0] + "  (? for help)")
 	}
@@ -791,19 +796,19 @@ func (m model) drivesView() string {
 	var lines []string
 	for i, d := range m.drives {
 		label := "\U000F02CA  " + d + ":"
-		if d == "local" {
+		switch d {
+		case "local":
 			label = "\U000F02CA  this computer"
-		} else if d == "icloud" {
+		case "icloud":
 			label = "\U000F015F  iCloud Drive"
+		case "+":
+			label = "+  link a cloud…"
 		}
 		if i == m.driveSel {
 			lines = append(lines, s.sel.Render(" "+padRight(label, 26)+" "))
 		} else {
 			lines = append(lines, " "+padRight(s.fg.Render(label), 26)+" ")
 		}
-	}
-	if len(m.drives) == 1 {
-		lines = append(lines, s.dim.Render(" no cloud yet: cnc login"))
 	}
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(m.th.Accent)).
 		Render(strings.Join(lines, "\n"))
