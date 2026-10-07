@@ -115,6 +115,16 @@ func Login(arg string) error {
 			fmt.Println("  " + friendly(ans.Error))
 		}
 		reply := ask(p, ans.Option)
+		if ans.Option.IsPassword && reply != "" {
+			// rclone stores passwords obscured and does not do it for
+			// answers given step by step, so obscure it here.
+			var ob struct {
+				Obscured string `json:"obscured"`
+			}
+			if err := rc.Call("core/obscure", map[string]any{"clear": reply}, &ob); err == nil {
+				reply = ob.Obscured
+			}
+		}
 		var next cfgAnswer
 		err = rc.Call("config/update", map[string]any{
 			"name": name, "parameters": map[string]any{},
@@ -138,7 +148,7 @@ func Login(arg string) error {
 	saveLoginTime(name)
 	fmt.Printf("\nLinked %s as %q.\n", prov.label, name)
 	fmt.Printf("  %-22s mounts it at %s (files download when opened)\n", "cnc setup "+name, mountDir(name))
-	fmt.Printf("  %-22s then press D to open it in a pane\n", "cnc")
+	fmt.Printf("  %-22s then press F11 to open it in a pane\n", "cnc")
 	return nil
 }
 
@@ -274,7 +284,7 @@ func friendly(msg string) string {
 	return msg
 }
 
-// loginCommand runs `cnc login` from inside the commander (D, then "link a cloud").
+// loginCommand runs `cnc login` from inside the commander (F11, then "link a cloud").
 func loginCommand() *exec.Cmd {
 	self, err := os.Executable()
 	if err != nil {

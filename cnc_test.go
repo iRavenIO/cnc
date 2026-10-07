@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -247,5 +248,29 @@ func TestSwapToLinkNeedsMount(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(src, "keep.txt")); string(b) != "x" {
 		t.Fatal("the local files must be untouched")
+	}
+}
+
+func TestTerminalCommand(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "rclone.conf")
+	os.WriteFile(conf, []byte("[box]\ntype = sftp\nhost = zero2w\nuser = zero\nport = 2222\n[bucket]\ntype = s3\nprovider = Minio\n"), 0o600)
+	t.Setenv("RCLONE_CONFIG", conf)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	rc, err := StartRC()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	argv, err := terminalCommand(rc, Location{"box", "srv/it's here"})
+	want := []string{"ssh", "-t", "-p", "2222", "zero@zero2w", `cd 'srv/it'\''s here' 2>/dev/null; exec "$SHELL" -l`}
+	if err != nil || strings.Join(argv, "|") != strings.Join(want, "|") {
+		t.Fatalf("sftp: %q %v", argv, err)
+	}
+	argv, _ = terminalCommand(rc, Location{"", "/tmp/a b"})
+	if argv[0] != "sh" || !strings.Contains(argv[2], "cd '/tmp/a b'") {
+		t.Fatalf("local: %q", argv)
+	}
+	if _, err := terminalCommand(rc, Location{"bucket", "x"}); err == nil {
+		t.Fatal("an unmounted S3 bucket has no shell")
 	}
 }

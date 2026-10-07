@@ -316,7 +316,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "enter", "l":
 			m.mode = modeNormal
 			if m.drives[m.driveSel] == "+" {
-				return m, tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press D to open the new cloud") })
+				return m, tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press F11 to open the new cloud") })
 			}
 			cmd := m.openDrive(m.drives[m.driveSel])
 			return m, cmd
@@ -402,6 +402,18 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+r":
 		cmd := m.reloadAll()
 		return m, cmd
+	case "T":
+		loc, rc := m.pane().loc, m.rc
+		return m, func() tea.Msg {
+			argv, err := terminalCommand(rc, loc)
+			if err == nil {
+				err = openTerminal(argv)
+			}
+			if err != nil {
+				return errMsg{err}
+			}
+			return flashMsg("terminal opened in " + loc.String())
+		}
 	case "w":
 		if m.running() > 0 {
 			m.progress = true
@@ -412,7 +424,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "u":
 		cmd := m.unpin()
 		return m, cmd
-	case "D", "alt+1", "alt+2":
+	case "f11", "D", "alt+1", "alt+2":
 		if key == "alt+1" {
 			m.active = 0
 		} else if key == "alt+2" {
@@ -819,7 +831,7 @@ func (m *model) command(line string) tea.Cmd {
 	case "h", "help":
 		m.help = true
 	case "login":
-		return tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press D to open the new cloud") })
+		return tea.ExecProcess(loginCommand(), func(error) tea.Msg { return flashMsg("press F11 to open the new cloud") })
 	default:
 		m.say("unknown command: " + f[0] + "  (? for help)")
 	}
@@ -938,12 +950,12 @@ func (m model) statusLine() string {
 func (m model) keyBar() string {
 	s := m.s
 	keys := [][2]string{{"1", "Help"}, {"2", "Rename"}, {"3", "View"}, {"4", "Edit"}, {"5", "Copy"},
-		{"6", "Move"}, {"7", "Mkdir"}, {"8", "Delete"}, {"9", "Sync"}, {"10", "Quit"}}
+		{"6", "Move"}, {"7", "Mkdir"}, {"8", "Delete"}, {"9", "Sync"}, {"10", "Quit"}, {"11", "Drives"}}
 	var b strings.Builder
 	for _, k := range keys {
 		b.WriteString(s.accent.Bold(true).Render(k[0]) + s.dim.Render(k[1]) + "  ")
 	}
-	b.WriteString(s.muted.Render("· hjkl  space mark  / filter  : cmd  D drive"))
+	b.WriteString(s.muted.Render("· hjkl  space mark  / filter  : cmd"))
 	return padRight(ansi.Truncate(b.String(), m.w, ""), m.w)
 }
 
@@ -978,7 +990,7 @@ func (m model) helpView() string {
 		title("Moving"),
 		h("j k  ↓ ↑", "down / up"), h("h ← Backspace", "parent folder"), h("l → Enter", "open folder or file"),
 		h("gg G", "first / last"), h("Ctrl+d / u", "half a page"), h("Tab", "other pane"),
-		h("/", "filter as you type"), h("D Alt+1 Alt+2", "disk or cloud"), h("=", "same folder both sides"),
+		h("/", "filter as you type"), h("F11 Alt+1/2", "disk or cloud, link one"), h("=", "same folder both sides"), h("T", "terminal here (ssh on SFTP)"),
 		h("Ctrl+r", "refresh"), h("w", "progress window"),
 		"",
 		title("Commands"),

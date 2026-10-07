@@ -41,7 +41,7 @@ cnc status         # linked clouds and synced folders
 ```
 
 Passwords and keys go straight to rclone over a private socket; cnc keeps
-no copy of them. In the commander, `D` then "link a cloud" does the same.
+no copy of them. In the commander, `F11` then "link a cloud" does the same.
 
 ## Keys
 
@@ -60,7 +60,8 @@ no copy of them. In the commander, `D` then "link a cloud" does the same.
 | `p` / `u` | download here / free the space (cloud files) |
 | `w` | progress window |
 | `/` | filter the folder as you type |
-| `D`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane |
+| `T` | terminal in this folder (SSH session on an SFTP server) |
+| `F11`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane, or link a new one |
 | `:cd`, `:mkdir`, `:sync`, `:drive`, `:q` | commands |
 | `?` / `F1` | help |
 
