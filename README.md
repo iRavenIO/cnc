@@ -9,8 +9,16 @@ rclone's backends work the same way once linked.
   cloud, or between two clouds, with progress.
 - The cloud as a drive: `cnc setup` mounts iCloud at `~/iCloud`; files are
   listed at once and downloaded the moment something opens them.
-- Two-way sync: put a local folder and a cloud folder side by side, press
-  F9, and they are kept the same every five minutes (rclone bisync).
+- Sync any two places (this computer, iCloud, a second iCloud, S3, Google
+  Drive ...): open them in the two panes and press F9.
+  - 1, two-way: both keep everything and stay the same, every five minutes
+    (rclone bisync).
+  - 2, keep it in the right pane: the left folder is copied to the right
+    (cloud) folder, checked, deleted here, and replaced by a link. It still
+    lists everything and opens like before; files download when opened.
+    `p` downloads files to keep them here, `u` frees the space again.
+- Copies, moves, deletes and syncs show a progress window: Esc cancels,
+  `b` sends it to the background, `w` brings it back.
 - Colours follow the current Omarchy theme.
 
 ## Requirements
@@ -48,7 +56,9 @@ no copy of them. In the commander, `D` then "link a cloud" does the same.
 | `F7` `n` | new folder |
 | `F8` `dd` `Del` | delete (asks first) |
 | `F3` `v` / `F4` `e` / `o` | view, edit, open with its app |
-| `F9` `s` | two-way sync of the two panes |
+| `F9` `s` | sync the two panes: 1 two-way, 2 keep it in the right pane |
+| `p` / `u` | download here / free the space (cloud files) |
+| `w` | progress window |
 | `/` | filter the folder as you type |
 | `D`, `Alt+1`, `Alt+2` | choose a disk or cloud for a pane |
 | `:cd`, `:mkdir`, `:sync`, `:drive`, `:q` | commands |

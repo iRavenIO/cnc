@@ -214,3 +214,38 @@ func TestSyncJobBetweenTwoClouds(t *testing.T) {
 		t.Fatal("pair lookup in either order")
 	}
 }
+
+func TestCloudOfAndCache(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	os.MkdirAll(filepath.Join(home, "iCloud", "Backup"), 0o755)
+	os.Symlink(filepath.Join(home, "iCloud", "Backup"), filepath.Join(home, "Backup"))
+	c, ok := cloudOf(filepath.Join(home, "Backup"), []string{"s3", "icloud"})
+	if !ok || c.Remote != "icloud" || c.Path != "Backup" {
+		t.Fatalf("link into the mount: %+v %v", c, ok)
+	}
+	if _, ok := cloudOf(home, []string{"icloud"}); ok {
+		t.Fatal("home is not in a cloud")
+	}
+	os.MkdirAll(vfsCacheDir(c), 0o755)
+	os.WriteFile(filepath.Join(vfsCacheDir(c), "a.jpg"), []byte("x"), 0o644)
+	got := cachedIn(c, []string{"a.jpg", "b.jpg"})
+	if !got["a.jpg"] || got["b.jpg"] {
+		t.Fatalf("cached: %v", got)
+	}
+}
+
+func TestSwapToLinkNeedsMount(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	src := filepath.Join(home, "src")
+	os.MkdirAll(src, 0o755)
+	os.WriteFile(filepath.Join(src, "keep.txt"), []byte("x"), 0o644)
+	if err := swapToLink(Location{"", src}, Location{"icloud", "Backup"}); err == nil {
+		t.Fatal("without a mount nothing may be deleted")
+	}
+	if b, _ := os.ReadFile(filepath.Join(src, "keep.txt")); string(b) != "x" {
+		t.Fatal("the local files must be untouched")
+	}
+}

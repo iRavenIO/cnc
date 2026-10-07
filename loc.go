@@ -92,6 +92,7 @@ type Entry struct {
 	Dir     bool
 	ModTime time.Time
 	Cached  bool // cloud file already downloaded to this computer
+	InCloud bool // local entry that lives in a cloud (inside a mount)
 }
 
 // List reads a directory, folders first, then by name.
@@ -136,6 +137,20 @@ func List(rc *RC, l Location) ([]Entry, error) {
 				}
 			}
 			out = append(out, en)
+		}
+	}
+	if l.Local() {
+		// A folder kept in the cloud: show which files are downloaded.
+		if cloud, ok := cloudOf(l.Path, rc.Remotes()); ok {
+			var names []string
+			for _, e := range out {
+				names = append(names, e.Name)
+			}
+			cached := cachedIn(cloud, names)
+			for i := range out {
+				out[i].Cached = cached[out[i].Name]
+				out[i].InCloud = !out[i].Dir
+			}
 		}
 	}
 	sortEntries(out)

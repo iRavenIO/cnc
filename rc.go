@@ -118,6 +118,10 @@ type JobStatus struct {
 	Finished bool   `json:"finished"`
 	Success  bool   `json:"success"`
 	Error    string `json:"error"`
+	Output   struct {
+		Success *bool  `json:"success"` // operations/check: did everything match
+		Status  string `json:"status"`
+	} `json:"output"`
 }
 
 type Stats struct {

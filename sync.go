@@ -19,7 +19,8 @@ type SyncPair struct {
 	// iCloud accounts, S3 and Google Drive, ...
 	Path1   string    `json:"path1"`
 	Path2   string    `json:"path2"`
-	Ready   bool      `json:"ready"` // the first full comparison (resync) is done
+	Mode    string    `json:"mode,omitempty"` // "" two-way; "link": Path1 moved into Path2 and is a link now
+	Ready   bool      `json:"ready"`          // the first full comparison (resync) is done
 	LastRun time.Time `json:"lastRun"`
 	LastErr string    `json:"lastError,omitempty"`
 
@@ -74,8 +75,8 @@ func (l Location) Spec() string {
 func FindPair(ps []SyncPair, a, b Location) int {
 	for i, p := range ps {
 		if b == (Location{}) {
-			if p.Path1 == a.Spec() || p.Path2 == a.Spec() {
-				return i
+			if p.Mode != "link" && (p.Path1 == a.Spec() || p.Path2 == a.Spec()) {
+				return i // two-way pairs only: a link is shown as ↗ instead
 			}
 			continue
 		}
@@ -134,6 +135,9 @@ func RunSync(log func(string)) error {
 	var firstErr error
 	for i := range ps {
 		p := &ps[i]
+		if p.Mode == "link" {
+			continue // nothing to sync: the folder is the cloud folder
+		}
 		args := []string{"bisync", p.Path1, p.Path2, "--create-empty-src-dirs", "--resilient", "--recover",
 			"--max-lock", "2m", "--conflict-resolve", "newer", "--conflict-loser", "num"}
 		if !p.Ready {

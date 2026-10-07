@@ -21,7 +21,8 @@ type panel struct {
 	filter  string
 	err     string
 	loading bool
-	synced  bool // this directory is half of a sync pair
+	synced  bool   // this directory is half of a sync pair
+	linkTo  string // this local folder is kept in the cloud, here
 }
 
 func newPanel(loc Location) *panel { return &panel{loc: loc, marked: map[string]bool{}} }
@@ -130,7 +131,7 @@ func (p *panel) view(m *model, w, h int, active bool) string {
 			size = "<DIR>"
 		}
 		mark := " "
-		if !p.loc.Local() && !e.Dir {
+		if (!p.loc.Local() || e.InCloud) && !e.Dir {
 			mark = s.dim.Render("☁")
 			if e.Cached {
 				mark = s.green.Render("✓")
@@ -162,6 +163,9 @@ func (p *panel) view(m *model, w, h int, active bool) string {
 	title := " " + p.loc.String() + " "
 	if p.synced {
 		title += "⇅ "
+	}
+	if p.linkTo != "" {
+		title += "↗ " + p.linkTo + " "
 	}
 	if p.filter != "" {
 		title += "/" + p.filter + " "
