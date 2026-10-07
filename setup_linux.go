@@ -35,6 +35,9 @@ func installServices(self, remote string) error {
 		{"--user", "daemon-reload"},
 		{"--user", "enable", "--now", "cnc-mount-" + remote + ".service"},
 		{"--user", "enable", "--now", "cnc-sync.timer"},
+		// enable --now leaves a running mount alone: restart it, so a
+		// rewritten unit (a new cnc) takes over.
+		{"--user", "restart", "cnc-mount-" + remote + ".service"},
 	} {
 		if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, out)

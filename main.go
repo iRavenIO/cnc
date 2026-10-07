@@ -37,7 +37,7 @@ func main() {
 	case "login":
 		check(Login(name))
 	case "setup":
-		check(Setup(pickRemote(name)))
+		check(Setup(pickRemote(cloudName(name))))
 	case "sync":
 		rc, err := StartRC()
 		check(err)

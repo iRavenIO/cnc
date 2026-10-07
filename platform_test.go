@@ -163,7 +163,7 @@ func TestSystemdUnits(t *testing.T) {
 	t.Setenv("HOME", "/home/me")
 	u := mountUnitText("icloud", "/home/me/My Apps/cnc", "/usr/bin/fusermount3")
 	for _, want := range []string{
-		`ExecStart="/home/me/My Apps/cnc" mount "icloud:"`,
+		`ExecStart="/home/me/My Apps/cnc" mount "icloud"`,
 		`ExecStartPre=-"/usr/bin/fusermount3" -uz "/home/me/iCloud"`,
 		"Type=notify", "Description=cnc: icloud mounted at /home/me/iCloud",
 	} {
@@ -173,6 +173,10 @@ func TestSystemdUnits(t *testing.T) {
 	}
 	if strings.Contains(u, "rclone mount") || strings.Contains(u, "--vfs") {
 		t.Fatal("the unit runs cnc, not an rclone program")
+	}
+	// The name may come with rclone's colon; the mount folder must not.
+	if cloudName("icloud:") != "icloud" || cloudName("icloud") != "icloud" || mountDir(cloudName("icloud:")) != "/home/me/iCloud" {
+		t.Fatal("cloudName")
 	}
 }
 

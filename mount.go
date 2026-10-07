@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/rclone/rclone/cmd/mountlib"
@@ -27,7 +28,12 @@ func mountOptions() vfscommon.Options {
 	return o
 }
 
+// cloudName is a cloud's name as rclone lists it: "icloud", also when it
+// is written "icloud:".
+func cloudName(s string) string { return strings.TrimSuffix(strings.TrimSpace(s), ":") }
+
 func Mount(remote string) error {
+	remote = cloudName(remote)
 	if _, err := StartRC(); err != nil {
 		return err
 	}

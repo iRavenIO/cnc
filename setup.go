@@ -83,7 +83,7 @@ func unitText(s string) string { return strings.ReplaceAll(s, "%", "%%") }
 // mountUnitText is the systemd unit that keeps a cloud mounted.
 func mountUnitText(remote, self, unmount string) string {
 	return fmt.Sprintf(mountUnit, unitText(remote), unitText(mountDir(remote)),
-		unitArg(remote+":"), unitArg(mountDir(remote)), unitArg(unmount), unitArg(self))
+		unitArg(remote), unitArg(mountDir(remote)), unitArg(unmount), unitArg(self))
 }
 
 // The launchd agents (macOS). The label names the agent for launchctl.
