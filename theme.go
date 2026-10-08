@@ -8,7 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Colours come from the current Omarchy theme, like amtui and whatscli.
+// Colours come from the current Omarchy theme, like amtui and watui.
 
 type Theme struct {
 	Accent, Fg, Muted, Dim, Sel, Bg, Red, Green, Yellow, Cyan string
