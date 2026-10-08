@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -343,7 +344,12 @@ func TestKindsAndApps(t *testing.T) {
 	if got := siblingsOfKind(filepath.Join(dir, "b.jpg"), kindImage); len(got) != 3 || filepath.Base(got[0]) != "a.png" {
 		t.Fatalf("siblings: %v", got)
 	}
-	if argv := appCommand("/x/movie.mkv", kindVideo); argv[0] != "mpv" || argv[len(argv)-1] != "/x/movie.mkv" {
+	// Video goes to mpv when it is installed, otherwise to the system opener.
+	wantVideo := openCommand("/x/movie.mkv")[0]
+	if _, err := exec.LookPath("mpv"); err == nil {
+		wantVideo = "mpv"
+	}
+	if argv := appCommand("/x/movie.mkv", kindVideo); argv[0] != wantVideo || argv[len(argv)-1] != "/x/movie.mkv" {
 		t.Fatalf("video: %v", argv)
 	}
 	if argv := appCommand("/x/doc.zip", kindOther); argv[0] != "xdg-open" {
