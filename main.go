@@ -19,7 +19,11 @@ const usage = `cnc: two panes for your disk and your clouds, like Norton Command
                      folders every 5 minutes (systemd on Linux, launchd on a Mac)
   cnc sync           sync the marked folders now (what the timer runs)
   cnc status         show linked clouds and synced folders
+  cnc --version      print the version
 `
+
+// version is set at build time: -ldflags "-X main.version=v0.1.0".
+var version = "dev"
 
 func main() {
 	args := os.Args[1:]
@@ -34,6 +38,8 @@ func main() {
 	switch cmd {
 	case "-h", "--help", "help":
 		fmt.Print(usage)
+	case "-v", "--version", "version":
+		fmt.Println("cnc", version)
 	case "login":
 		check(Login(name))
 	case "setup":

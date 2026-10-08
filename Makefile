@@ -1,6 +1,7 @@
 # One self-contained binary per platform: rclone is inside, no cgo.
 PLATFORMS = darwin-arm64 darwin-amd64 linux-arm64 linux-amd64
-LDFLAGS = -s -w
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS = -s -w -X main.version=$(VERSION)
 
 .PHONY: build test vet dist clean
 

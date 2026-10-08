@@ -1,4 +1,4 @@
-module cnc
+module gitlab.com/koushamad/cnc
 
 go 1.27.1
 
