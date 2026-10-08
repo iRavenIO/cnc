@@ -136,3 +136,11 @@ them.
 
 In a cloud pane, ☁ means the file is only in the cloud and ✓ that it is
 also on this computer.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+
+cnc builds in [rclone](https://github.com/rclone/rclone), Copyright (C) 2012
+by Nick Craig-Wood, also under the MIT license. The other Go modules keep
+their own licenses.
