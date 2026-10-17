@@ -39,8 +39,8 @@ rclone's backends work the same way once linked.
   cloud: through the mount when there is one, otherwise the changed copy
   is uploaded when the editor closes. Copies opened in other apps are
   read-only, so an app cannot quietly save into the copy.
-- `p` keeps files in the mount's cache, which holds up to 20 GB for up to
-  30 days; rclone may drop older ones after that (they download again when
+- `p` keeps files in the mount's cache, which holds up to 3 GB for up to
+  1 hour; rclone drops older ones after that (they download again when
   opened). `u` refuses files whose changes are not uploaded yet.
 - Colours follow the current Omarchy theme when there is one, and a
   built-in dark theme otherwise (a Mac).

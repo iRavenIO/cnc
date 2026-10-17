@@ -259,7 +259,7 @@ func TestOpenCommandsPerSystem(t *testing.T) {
 	if argv := openCommand("/x/a.zip"); len(argv) != 2 || argv[1] != "/x/a.zip" {
 		t.Fatalf("open: %v", argv)
 	}
-	if mountOptions().CacheMaxSize != 20<<30 {
+	if mountOptions().CacheMaxSize != 3<<30 {
 		t.Fatal("mount cache size")
 	}
 }

@@ -15,14 +15,14 @@ import (
 // cnc mount <remote>: the cloud as a folder (~/iCloud), served by rclone
 // inside this process until it is stopped. `cnc setup` runs it as a
 // service. Files are listed at once and downloaded when something reads
-// them; they stay in rclone's cache for up to 30 days, 20 GB in all.
+// them; they stay in rclone's cache for up to 1 hour, 3 GB in all.
 
 // mountOptions are the cache settings of the mount.
 func mountOptions() vfscommon.Options {
 	o := vfscommon.Opt
 	o.CacheMode = vfscommon.CacheModeFull
-	o.CacheMaxAge = fs.Duration(720 * time.Hour)
-	o.CacheMaxSize = 20 << 30
+	o.CacheMaxAge = fs.Duration(time.Hour)
+	o.CacheMaxSize = 3 << 30
 	o.DirCacheTime = fs.Duration(5 * time.Minute)
 	o.PollInterval = fs.Duration(time.Minute)
 	return o
